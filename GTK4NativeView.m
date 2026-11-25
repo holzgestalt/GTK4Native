@@ -139,6 +139,32 @@ static GtkConstraintAttribute attribute(NSLayoutAttribute attr)
     default: return GTK_CONSTRAINT_ATTRIBUTE_NONE;
   }
 }
+
+static double nativeBaselineOffset(GtkWidget *widget, GtkConstraintAttribute *anchor)
+{
+  *anchor = GTK_CONSTRAINT_ATTRIBUTE_TOP;
+  if (!widget) return 0;
+  int baseline = -1;
+  gtk_widget_measure(widget,GTK_ORIENTATION_VERTICAL,-1,NULL,NULL,NULL,&baseline);
+  if (baseline >= 0) return baseline;
+
+  // GtkEntry and editable combo boxes center their GtkText child, but do
+  // not expose its baseline on the outer widget.
+  GtkWidget *entry = GTK_IS_COMBO_BOX(widget) ? gtk_combo_box_get_child(GTK_COMBO_BOX(widget)) : widget;
+  if (GTK_IS_ENTRY(entry)) {
+    GtkEditable *text = gtk_editable_get_delegate(GTK_EDITABLE(entry));
+    if (GTK_IS_TEXT(text)) {
+      int textHeight = 0;
+      gtk_widget_measure(GTK_WIDGET(text),GTK_ORIENTATION_VERTICAL,-1,NULL,&textHeight,NULL,&baseline);
+      if (baseline >= 0) {
+        *anchor = GTK_CONSTRAINT_ATTRIBUTE_CENTER_Y;
+        return baseline - textHeight/2.0;
+      }
+    }
+  }
+  return 0;
+}
+
 // Legacy drawing-only view compatibility belongs in the provider.
 static BOOL compatibilityView(NSView *view,NSString *className)
 {
@@ -1374,14 +1400,13 @@ static NSArray *structure(NSView *view)
       constant=MAX(constant,minimum);
     }
     // GtkConstraintLayout's baseline variable does not position GtkLabel text
-    // in the installed GTK. Express the font-measured baseline through TOP.
+    // in the installed GTK. Use the measured offset from a native edge or
+    // center; compact entries are centered even when their slot is taller.
     if(firstAttr==GTK_CONSTRAINT_ATTRIBUTE_BASELINE) {
-      int baseline=-1; if(first) gtk_widget_measure(GTK_WIDGET(first),GTK_ORIENTATION_VERTICAL,-1,NULL,NULL,NULL,&baseline);
-      constant-=MAX(0,baseline); firstAttr=GTK_CONSTRAINT_ATTRIBUTE_TOP;
+      constant-=nativeBaselineOffset(first,&firstAttr);
     }
     if(secondAttr==GTK_CONSTRAINT_ATTRIBUTE_BASELINE) {
-      int baseline=-1; if(second) gtk_widget_measure(GTK_WIDGET(second),GTK_ORIENTATION_VERTICAL,-1,NULL,NULL,NULL,&baseline);
-      constant+=c.multiplier*MAX(0,baseline); secondAttr=GTK_CONSTRAINT_ATTRIBUTE_TOP;
+      constant+=c.multiplier*nativeBaselineOffset(second,&secondAttr);
     }
     double multiplier=c.multiplier;
     // Keep the child as GTK's target. Parent-target equations from nibs are
