@@ -193,9 +193,15 @@ static void toolbarSearchChanged(GtkSearchEntry *entry, gpointer data)
   NSSearchField *field = (id)[[(NSToolbarItem *)data view] retain];
   NSString *text = [NSString stringWithUTF8String:gtk_editable_get_text(GTK_EDITABLE(entry))];
   if (![[field stringValue] isEqual:text]) {
+    BOOL wasSearching = [[field stringValue] length] > 0, searching = [text length] > 0;
     [field setStringValue:text];
     [[NSNotificationCenter defaultCenter] postNotificationName:NSControlTextDidChangeNotification object:field];
     [field sendAction:[field action] to:[field target]];
+    id delegate = [field delegate];
+    if (searching && !wasSearching && [delegate respondsToSelector:@selector(searchFieldDidStartSearching:)])
+      [delegate searchFieldDidStartSearching:field];
+    if (!searching && wasSearching && [delegate respondsToSelector:@selector(searchFieldDidEndSearching:)])
+      [delegate searchFieldDidEndSearching:field];
   }
   [field release];
 }
