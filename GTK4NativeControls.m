@@ -215,6 +215,7 @@ static gboolean controlScroll(GtkEventControllerScroll *controller, double dx, d
   NSMutableArray *pending = [NSMutableArray array];
   NSWindow *window = [_host window];
   if ([window contentView]) [pending addObject:[window contentView]];
+  if ([_host titlebarAccessoryArea]) [pending addObjectsFromArray:[[_host titlebarAccessoryArea] subviews]];
   graphene_rect_t body;
   if (!gtk_widget_compute_bounds(_host->_nativeContent, _host->_host, &body)) return @[];
   CGFloat factor = [window userSpaceScaleFactor] / MAX(1, gtk_widget_get_scale_factor(_host->_host));

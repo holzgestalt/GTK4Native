@@ -635,6 +635,8 @@ static gboolean controlDefaultKey(GtkEventControllerKey *controller, guint keyva
         [view setFrame:frame];
       } else if ([view isKindOfClass:[NSMenuView class]]) {
         NSPoint origin = [view frame].origin; origin.y -= _toolbarExtraHeight; [view setFrameOrigin:origin];
+      } else if (view == [self titlebarAccessoryArea]) {
+        NSPoint origin = [view frame].origin; origin.y -= _toolbarExtraHeight; [view setFrameOrigin:origin];
       }
   } else [[[window toolbar] _toolbarView] setHidden:NO];
 }
@@ -875,7 +877,7 @@ static gboolean controlDefaultKey(GtkEventControllerKey *controller, guint keyva
       gtk_window_set_modal(GTK_WINDOW(_host), modal);
     [self updateNativeToolbar];
     NSMutableArray *nativeRects = [NSMutableArray arrayWithArray:[_nativeControls update]];
-    BOOL fallbackNeeded=hasMenu || (hasToolbar && ![self canHostToolbar])
+    BOOL fallbackNeeded=hasMenu || [self titlebarAccessoryArea] || (hasToolbar && ![self canHostToolbar])
       || !GSNativeViewPeerForView(window.contentView);
     gtk_widget_set_visible(_appKitClip,fallbackNeeded);
     for (GTK4NativeTable *peer in [_nativeTables allObjects]) {
