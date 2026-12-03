@@ -179,9 +179,20 @@ static BOOL nativeKeyMappingsSupported(void)
   return YES;
 }
 
+// GMenu can't hold an AppKit view: AppKit shows menus that have one.
+static BOOL menuHasItemView(NSMenu *menu)
+{
+  for (NSMenuItem *item in [menu itemArray]) {
+    if ([item respondsToSelector:@selector(view)] && [(id)item view]) return YES;
+    if ([item hasSubmenu] && menuHasItemView([item submenu])) return YES;
+  }
+  return NO;
+}
+
 static BOOL GTK4RunNativeMenu(NSMenu *menu, NSRect rect, NSWindow *owner, BOOL *maySwitch)
 {
   if (maySwitch) *maySwitch = NO;
+  if (menuHasItemView(menu)) return NO;
   GdkDisplay *display = gdk_display_get_default();
   if (!display || !GDK_IS_X11_DISPLAY(display) || !menu || !owner) return NO;
   if (!nativeKeyMappingsSupported()) return NO;
