@@ -28,7 +28,11 @@ gboolean gtk4_renderer_scrollbar_prepare(GTK4Renderer *renderer, gboolean horizo
   double value, double proportion, gboolean enabled, gboolean pressed,
   int width, int height, GTK4ScrollbarGeometry *geometry);
 gboolean gtk4_renderer_init(GTK4Renderer *renderer);
-gboolean gtk4_renderer_color(GTK4Renderer *renderer, const char *name, GdkRGBA *color);
+gboolean gtk4_widget_color(GtkWidget *widget, const char *name, GdkRGBA *color);
+/* A widget outside of every window whose named colors are those of the desktop's
+ * theme in its light or dark variant, or of GTK's own theme when it has none.
+ * The caller owns the reference. */
+GtkWidget *gtk4_palette_widget(gboolean dark);
 void gtk4_renderer_entry_insets(GTK4Renderer *renderer, GtkBorder *insets);
 int gtk4_renderer_natural_height(GtkWidget *widget);
 gboolean gtk4_renderer_foreground(GtkWidget *widget, GtkStateFlags state, GdkRGBA *color);

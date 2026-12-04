@@ -355,39 +355,56 @@ void GTK4NativeRoundWindowCorners(GtkWidget *window, gpointer unused)
   [super dealloc];
 }
 
+// Colors that GTK has no name for keep GNUstep's defaults; no palette is invented.
+static void setNativeColors(NSColorList *list, GtkWidget *widget)
+{
+  const char *gtkNames[] = {"theme_bg_color", "theme_fg_color", "theme_base_color",
+    "theme_text_color", "theme_fg_color", "theme_selected_bg_color",
+    "theme_selected_fg_color", "insensitive_fg_color", "theme_bg_color",
+    "theme_base_color", "theme_selected_bg_color", "theme_base_color",
+    "accent_bg_color", "borders", "theme_selected_bg_color",
+    "theme_selected_fg_color"};
+  NSString *keys[] = {@"windowBackgroundColor", @"controlTextColor", @"textBackgroundColor",
+    @"textColor", @"labelColor", @"selectedTextBackgroundColor",
+    @"selectedTextColor", @"disabledControlTextColor", @"controlColor",
+    @"controlBackgroundColor", @"selectedControlColor", @"_sourceListBackgroundColor",
+    @"controlAccentColor", @"separatorColor", @"alternateSelectedControlColor",
+    @"alternateSelectedControlTextColor"};
+  for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+    GdkRGBA color;
+    BOOL found = gtk4_widget_color(widget, gtkNames[i], &color);
+    if (!found && [keys[i] isEqualToString:@"controlAccentColor"])
+      found = gtk4_widget_color(widget, "theme_selected_bg_color", &color);
+    if (found)
+      [list setColor:[NSColor colorWithCalibratedRed:color.red
+        green:color.green blue:color.blue alpha:color.alpha] forKey:keys[i]];
+  }
+}
+
 - (NSColorList *)colors
 {
   if (!_available) return [super colors];
   if (!_nativeColors) {
+    // NSColor adds the missing ones, light or dark to match these.
     NSColorList *base = [super colors];
-    if (!base) base = [NSColorList colorListNamed:@"System"];
     _nativeColors = [[NSColorList alloc] initWithName:@"System"];
     for (NSString *key in [base allKeys])
       [_nativeColors setColor:[base colorWithKey:key] forKey:key];
-    // Missing symbolic colors retain GNUstep defaults; no palette is invented.
-    const char *gtkNames[] = {"theme_bg_color", "theme_fg_color", "theme_base_color",
-      "theme_text_color", "theme_fg_color", "theme_selected_bg_color",
-      "theme_selected_fg_color", "insensitive_fg_color", "theme_bg_color",
-      "theme_base_color", "theme_selected_bg_color", "theme_base_color",
-      "accent_bg_color", "borders", "theme_selected_bg_color",
-      "theme_selected_fg_color"};
-    NSString *keys[] = {@"windowBackgroundColor", @"controlTextColor", @"textBackgroundColor",
-      @"textColor", @"labelColor", @"selectedTextBackgroundColor",
-      @"selectedTextColor", @"disabledControlTextColor", @"controlColor",
-      @"controlBackgroundColor", @"selectedControlColor", @"_sourceListBackgroundColor",
-      @"controlAccentColor", @"separatorColor", @"alternateSelectedControlColor",
-      @"alternateSelectedControlTextColor"};
-    for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
-      GdkRGBA color;
-      BOOL found = gtk4_renderer_color(&_renderer, gtkNames[i], &color);
-      if (!found && [keys[i] isEqualToString:@"controlAccentColor"])
-        found = gtk4_renderer_color(&_renderer, "theme_selected_bg_color", &color);
-      if (found)
-        [_nativeColors setColor:[NSColor colorWithCalibratedRed:color.red
-          green:color.green blue:color.blue alpha:color.alpha] forKey:keys[i]];
-    }
+    setNativeColors(_nativeColors, _renderer.window);
   }
   return _nativeColors;
+}
+
+- (NSColorList *)colorsForAppearance:(NSAppearance *)appearance
+{
+  if (!_available) return [super colorsForAppearance:appearance];
+  BOOL dark = [[appearance bestMatchFromAppearancesWithNames:
+    @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] isEqualToString:NSAppearanceNameDarkAqua];
+  NSColorList *list = [[[NSColorList alloc] initWithName:@"System"] autorelease];
+  GtkWidget *palette = gtk4_palette_widget(dark);
+  setNativeColors(list, palette);
+  g_object_unref(palette);
+  return list;
 }
 
 - (BOOL)paintWidget:(GtkWidget *)widget state:(GtkStateFlags)state

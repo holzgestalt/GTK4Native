@@ -1,5 +1,6 @@
 #include "GTK4Renderer.h"
 #include <math.h>
+#include <string.h>
 
 /* An offscreen GtkWindow subclass keeps the widget tree renderable while
  * never presenting its GdkSurface. Use only public GTK subclassing APIs. */
@@ -200,9 +201,67 @@ gboolean gtk4_renderer_scrollbar_prepare(GTK4Renderer *r, gboolean horizontal,
   return TRUE;
 }
 
-gboolean gtk4_renderer_color(GTK4Renderer *r, const char *name, GdkRGBA *color)
+gboolean gtk4_widget_color(GtkWidget *widget, const char *name, GdkRGBA *color)
 {
-  return gtk_style_context_lookup_color(gtk_widget_get_style_context(r->window), name, color);
+  return gtk_style_context_lookup_color(gtk_widget_get_style_context(widget), name, color);
+}
+
+static GtkWidget *palette_widget(GtkCssProvider *provider)
+{
+  GtkWidget *widget = gtk_label_new(NULL);
+  g_object_ref_sink(widget);
+  // Above the desktop's theme and the user's gtk.css, which are for the other variant.
+  gtk_style_context_add_provider(gtk_widget_get_style_context(widget),
+    GTK_STYLE_PROVIDER(provider), GTK_STYLE_PROVIDER_PRIORITY_USER + 1);
+  return widget;
+}
+
+GtkWidget *gtk4_palette_widget(gboolean dark)
+{
+  char *name = NULL;
+  const char *forced = g_getenv("GTK_THEME");
+  if (forced && *forced) {
+    name = g_strdup(forced);
+    char *variant = strchr(name, ':');
+    if (variant) *variant = 0;
+  } else
+    g_object_get(gtk_settings_get_default(), "gtk-theme-name", &name, NULL);
+  // Some themes are a pair, Name and Name-dark, others have a dark variant.
+  if (name && (g_str_has_suffix(name, "-dark") || g_str_has_suffix(name, "-Dark")))
+    name[strlen(name) - 5] = 0;
+
+  for (int attempt = 0; attempt < 3 && name && *name; attempt++) {
+    static const char *const suffixes[] = {"", "-dark", "-Dark"};
+    if (attempt && !dark) break;
+    char *candidate = g_strconcat(name, suffixes[attempt], NULL);
+    GtkCssProvider *provider = gtk_css_provider_new();
+#if GTK_CHECK_VERSION(4, 20, 0)
+    g_object_set(provider, "prefers-color-scheme",
+      dark ? GTK_INTERFACE_COLOR_SCHEME_DARK : GTK_INTERFACE_COLOR_SCHEME_LIGHT, NULL);
+#endif
+    gtk_css_provider_load_named(provider, candidate, dark && !attempt ? "dark" : NULL);
+    GtkWidget *widget = palette_widget(provider);
+    g_object_unref(provider);
+    g_free(candidate);
+    GdkRGBA ground, text;
+    // GTK silently loads another variant or theme when there is none.
+    if (gtk4_widget_color(widget, "theme_bg_color", &ground)
+        && gtk4_widget_color(widget, "theme_fg_color", &text)
+        && (ground.green < text.green) == !!dark) {
+      g_free(name);
+      return widget;
+    }
+    g_object_unref(widget);
+  }
+  g_free(name);
+
+  GtkCssProvider *provider = gtk_css_provider_new();
+  gtk_css_provider_load_from_resource(provider, dark
+    ? "/org/gtk/libgtk/theme/Default/Default-dark.css"
+    : "/org/gtk/libgtk/theme/Default/Default-light.css");
+  GtkWidget *widget = palette_widget(provider);
+  g_object_unref(provider);
+  return widget;
 }
 
 void gtk4_renderer_entry_insets(GTK4Renderer *r, GtkBorder *insets)
