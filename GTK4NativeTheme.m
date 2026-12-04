@@ -369,12 +369,14 @@ void GTK4NativeRoundWindowCorners(GtkWidget *window, gpointer unused)
       "theme_text_color", "theme_fg_color", "theme_selected_bg_color",
       "theme_selected_fg_color", "insensitive_fg_color", "theme_bg_color",
       "theme_base_color", "theme_selected_bg_color", "theme_base_color",
-      "accent_bg_color", "borders"};
+      "accent_bg_color", "borders", "theme_selected_bg_color",
+      "theme_selected_fg_color"};
     NSString *keys[] = {@"windowBackgroundColor", @"controlTextColor", @"textBackgroundColor",
       @"textColor", @"labelColor", @"selectedTextBackgroundColor",
       @"selectedTextColor", @"disabledControlTextColor", @"controlColor",
       @"controlBackgroundColor", @"selectedControlColor", @"_sourceListBackgroundColor",
-      @"controlAccentColor", @"separatorColor"};
+      @"controlAccentColor", @"separatorColor", @"alternateSelectedControlColor",
+      @"alternateSelectedControlTextColor"};
     for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
       GdkRGBA color;
       BOOL found = gtk4_renderer_color(&_renderer, gtkNames[i], &color);
