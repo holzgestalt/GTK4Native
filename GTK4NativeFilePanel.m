@@ -1,5 +1,6 @@
 #import "GTK4NativeFilePanel.h"
 #import "GTK4NativeWindow.h"
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <gtk/gtk.h>
 #include <libintl.h>
 
@@ -45,7 +46,10 @@ static NSArray *choose(NSSavePanel *panel, NSString *directory, NSString *name)
   }
   if ([[panel allowedFileTypes] count] && action != GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER) {
     GtkFileFilter *filter = gtk_file_filter_new();
-    gtk_file_filter_set_name(filter, [[[panel allowedFileTypes] componentsJoinedByString:@", "] UTF8String]);
+    NSMutableArray *names = [NSMutableArray array];
+    for (UTType *type in [panel allowedContentTypes])
+      [names addObject:[type localizedDescription] ?: [type preferredFilenameExtension] ?: [type identifier]];
+    gtk_file_filter_set_name(filter, [[names componentsJoinedByString:@", "] UTF8String]);
     for (NSString *type in [panel allowedFileTypes])
       gtk_file_filter_add_pattern(filter, [[@"*." stringByAppendingString:type] UTF8String]);
     gtk_file_chooser_add_filter(chooser, filter);
