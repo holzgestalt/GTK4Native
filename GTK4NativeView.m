@@ -166,6 +166,34 @@ static double nativeBaselineOffset(GtkWidget *widget, GtkConstraintAttribute *an
 }
 
 // Legacy drawing-only view compatibility belongs in the provider.
+// NSMenuItem has -isHidden in the holzgestalt libs-gui only.
+static BOOL popupItemHidden(id<NSMenuItem> item)
+{
+  return [item respondsToSelector:@selector(isHidden)] && [(NSMenuItem *)item isHidden];
+}
+
+// A drop-down lists the items that aren't hidden: the index of each.
+static NSArray *popupListedIndices(NSPopUpButton *popup)
+{
+  NSMutableArray *indices=[NSMutableArray array];
+  NSInteger count=popup.numberOfItems;
+  for(NSInteger i=0;i<count;i++)
+    if(!popupItemHidden([popup itemAtIndex:i])) [indices addObject:@(i)];
+  return indices;
+}
+
+static guint popupListPosition(NSPopUpButton *popup,NSInteger index)
+{
+  NSUInteger position=index>=0?[popupListedIndices(popup) indexOfObject:@(index)]:NSNotFound;
+  return position!=NSNotFound?(guint)position:GTK_INVALID_LIST_POSITION;
+}
+
+static NSInteger popupItemIndex(NSPopUpButton *popup,guint position)
+{
+  NSArray *indices=popupListedIndices(popup);
+  return position<[indices count]?[[indices objectAtIndex:position] integerValue]:-1;
+}
+
 static BOOL compatibilityView(NSView *view,NSString *className)
 {
   Class type=NSClassFromString(className);
@@ -594,9 +622,9 @@ static void popupItemSetup(GtkSignalListItemFactory *factory, GtkListItem *item,
 static void popupItemBind(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer unused)
 {
   NSPopUpButton *popup = g_object_get_data(G_OBJECT(factory), "appkit-popup");
-  guint index = gtk_list_item_get_position(item);
+  NSInteger index = popupItemIndex(popup, gtk_list_item_get_position(item));
   GtkStringObject *value = gtk_list_item_get_item(item);
-  id<NSMenuItem> menuItem=index<(guint)popup.numberOfItems?[popup itemAtIndex:index]:nil;
+  id<NSMenuItem> menuItem=index>=0?[popup itemAtIndex:index]:nil;
   BOOL separator=menuItem.isSeparatorItem;
   BOOL enabled=menuItem && menuItem.isEnabled && !separator;
   GtkWidget *row=gtk_list_item_get_child(item);
@@ -1111,9 +1139,10 @@ static NSArray *structure(NSView *view)
     // an empty dropdown has a different minimum from its populated control.
     GtkStringList *strings=gtk_string_list_new(NULL);
     NSPopUpButton *popup=(id)view;
-    for(id<NSMenuItem> item in popup.itemArray) gtk_string_list_append(strings,(item.title?:@"").UTF8String);
+    for(id<NSMenuItem> item in popup.itemArray)
+      if(!popupItemHidden(item)) gtk_string_list_append(strings,(item.title?:@"").UTF8String);
     widget = gtk_drop_down_new(G_LIST_MODEL(strings), NULL);
-    gtk_drop_down_set_selected(GTK_DROP_DOWN(widget),popup.indexOfSelectedItem>=0?(guint)popup.indexOfSelectedItem:GTK_INVALID_LIST_POSITION);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(widget),popupListPosition(popup,popup.indexOfSelectedItem));
     GtkListItemFactory *factory = gtk_signal_list_item_factory_new();
     g_object_set_data_full(G_OBJECT(factory), "appkit-popup", [view retain], releaseObject);
     gtk_drop_down_set_factory(GTK_DROP_DOWN(widget),factory);
@@ -1649,7 +1678,7 @@ static NSArray *structure(NSView *view)
       NSPopUpButton *popup = (id)view;
       NSMutableArray *signature = [NSMutableArray array];
       for (id<NSMenuItem> item in [popup itemArray])
-        [signature addObject:@[[item title] ?: @"", @([item isEnabled]), @([item isSeparatorItem])]];
+        [signature addObject:@[[item title] ?: @"", @([item isEnabled]), @([item isSeparatorItem]), @(popupItemHidden(item))]];
       if(GTK_IS_MENU_BUTTON(widget)) {
         if(![signature isEqual:(id)g_object_get_data(G_OBJECT(widget),"appkit-popup-items")]) {
           GtkWidget *popover=gtk_popover_new(),*menu=gtk_box_new(GTK_ORIENTATION_VERTICAL,0);
@@ -1657,6 +1686,7 @@ static NSArray *structure(NSView *view)
           gtk_popover_set_has_arrow(GTK_POPOVER(popover),FALSE);
           for(NSInteger i=1;i<popup.numberOfItems;i++) {
             NSMenuItem *item=[popup itemAtIndex:i];
+            if(popupItemHidden(item)) continue;
             if(item.isSeparatorItem) { gtk_box_append(GTK_BOX(menu),gtk_separator_new(GTK_ORIENTATION_HORIZONTAL)); continue; }
             GtkWidget *button=gtk_button_new(); gtk_widget_add_css_class(button,"flat");
             buttonContent(button,item.title,item.image,NSImageLeft,NSRoundRectBezelStyle,NO,_scale);
@@ -1679,13 +1709,13 @@ static NSArray *structure(NSView *view)
       }
       if (![signature isEqual:(id)g_object_get_data(G_OBJECT(widget), "appkit-popup-items")]) {
         GtkStringList *strings = gtk_string_list_new(NULL);
-        for (id<NSMenuItem> item in [popup itemArray]) gtk_string_list_append(strings, [[item title] UTF8String] ?: "");
+        for (id<NSMenuItem> item in [popup itemArray])
+          if (!popupItemHidden(item)) gtk_string_list_append(strings, [[item title] UTF8String] ?: "");
         gtk_drop_down_set_model(GTK_DROP_DOWN(widget), G_LIST_MODEL(strings));
         g_object_unref(strings);
         g_object_set_data_full(G_OBJECT(widget), "appkit-popup-items", [signature copy], releaseObject);
       }
-      NSInteger index = [popup indexOfSelectedItem];
-      gtk_drop_down_set_selected(GTK_DROP_DOWN(widget), index >= 0 ? (guint)index : GTK_INVALID_LIST_POSITION);
+      gtk_drop_down_set_selected(GTK_DROP_DOWN(widget), popupListPosition(popup, [popup indexOfSelectedItem]));
     } else if ([view isKindOfClass:[NSSwitch class]]) {
       gtk_switch_set_active(GTK_SWITCH(widget), [(NSSwitch *)view integerValue] != NSOffState);
     } else if ([view isKindOfClass:[NSSegmentedControl class]]) {
@@ -1930,6 +1960,8 @@ static NSArray *structure(NSView *view)
       NSPopUpButton *popup = (id)control;
       guint index = GTK_IS_DROP_DOWN(widget)?gtk_drop_down_get_selected(GTK_DROP_DOWN(widget))
         :GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(widget),"appkit-popup-index"))-1;
+      // The drop-down lists only the items that aren't hidden.
+      if (GTK_IS_DROP_DOWN(widget)) index = (guint)popupItemIndex(popup, index);
       // GObject can queue another notify after a rejected selection is reset.
       // Synchronization is not a second user action.
       if (index == (guint)[popup indexOfSelectedItem]) return;
