@@ -45,9 +45,34 @@ typedef uint32_t uint32;
 
 typedef uint32_t UInt32;
 #define kTextEncodingMacRoman 0
-// Stand-ins for the CoreFoundation calls GSFontTools makes. Foundation.h includes
-// gnustep-corebase's CoreFoundation when it is installed, and its declarations win.
-#if defined(__OBJC__) && !defined(__COREFOUNDATION_CFDATA_H__)
+#ifdef __OBJC__
+#if defined(__COREFOUNDATION_CFBASE_H__) || defined(__COREFOUNDATION_CFDATA_H__)
+// gnustep-corebase's CoreFoundation is there (through Foundation.h, or
+// AppKit with Opal's CoreGraphics): keep its types and send the two
+// conversions to Foundation under other names.
+// Like the CF functions they return objects the caller owns, for
+// CoreFoundation's CFBridgingRelease.
+#if __has_feature(objc_arc)
+#define GTK4_CF_RETAINED(type, object) ((__bridge_retained type)(object))
+#else
+#define GTK4_CF_RETAINED(type, object) ((type)[(object) retain])
+#endif
+static inline CFDataRef GTK4CFStringCreateExternalRepresentation(CFAllocatorRef allocator, CFStringRef string, CFStringEncoding encoding, UInt8 lossByte) {
+    if (encoding != 0) return NULL;
+    return GTK4_CF_RETAINED(CFDataRef, [(__bridge NSString *)string dataUsingEncoding:NSMacOSRomanStringEncoding allowLossyConversion:YES]);
+}
+static inline CFStringRef GTK4CFStringCreateFromExternalRepresentation(CFAllocatorRef allocator, CFDataRef data, CFStringEncoding encoding) {
+    if (encoding != 0) return NULL;
+    NSString *string = [[NSString alloc] initWithData:(__bridge NSData *)data encoding:NSMacOSRomanStringEncoding];
+#if __has_feature(objc_arc)
+    return (__bridge_retained CFStringRef)string;
+#else
+    return (CFStringRef)string;
+#endif
+}
+#define CFStringCreateExternalRepresentation GTK4CFStringCreateExternalRepresentation
+#define CFStringCreateFromExternalRepresentation GTK4CFStringCreateFromExternalRepresentation
+#else
 #define CFStringRef NSString *
 typedef NSData *CFDataRef;
 typedef uint32_t CFStringEncoding;
@@ -60,4 +85,5 @@ static inline NSString *CFStringCreateFromExternalRepresentation(void *allocator
     if (encoding != 0) return nil;
     return [[NSString alloc] initWithData:data encoding:NSMacOSRomanStringEncoding];
 }
+#endif
 #endif
