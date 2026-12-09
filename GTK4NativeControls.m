@@ -346,7 +346,7 @@ static gboolean controlScroll(GtkEventControllerScroll *controller, double dx, d
       g_signal_connect_data(scrollEvents, "scroll", G_CALLBACK(controlScroll), [view retain], releaseScrollSource, 0);
       gtk_widget_add_controller(peer->clip, scrollEvents);
       if(peer->fillsWindow) {
-        GtkWidget *overlay=gtk_window_get_child(GTK_WINDOW(_host->_host));
+        GtkWidget *overlay=_host->_nativeContentOverlay;
         g_object_set_data(G_OBJECT(peer->clip),"appkit-native-scene",GINT_TO_POINTER(1));
         gtk_overlay_add_overlay(GTK_OVERLAY(overlay),peer->clip);
         gtk_overlay_set_measure_overlay(GTK_OVERLAY(overlay),peer->clip,TRUE);

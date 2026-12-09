@@ -150,10 +150,37 @@ static BOOL nativeToolbarHasFocus(GTK4NativeWindowDecorationView *view)
   GtkWidget *focus = gtk_root_get_focus(GTK_ROOT(view->_host));
   return focus && ((view->_nativeToolbar && gtk_widget_is_ancestor(focus, view->_nativeToolbar))
     || (view->_nativeToolbarSearch && gtk_widget_is_ancestor(focus, view->_nativeToolbarSearch))
+    || (view->_nativeToolbarSearchRows && gtk_widget_is_ancestor(focus, view->_nativeToolbarSearchRows))
     || focus==view->_appKitContent
     || nativeContentContainsWidget(view,focus));
 }
 static void toolbarItemReleased(gpointer item) { [(id)item release]; }
+static void toolbarShowMenuAtWidget(NSMenu *menu, GtkWidget *anchor,
+  const GdkRectangle *rect, NSWindow *owner)
+{
+  GtkNative *native = gtk_widget_get_native(anchor);
+  GtkWidget *host = GTK_WIDGET(native);
+  graphene_rect_t bounds;
+  if (native && gtk_widget_compute_bounds(anchor, host, &bounds)) {
+    if (rect) {
+      bounds.origin.x += rect->x;
+      bounds.origin.y += rect->y;
+      bounds.size.width = rect->width;
+      bounds.size.height = rect->height;
+    }
+    GdkSurface *surface = gtk_native_get_surface(native);
+    int scale = gdk_surface_get_scale_factor(surface);
+    double dx, dy; gtk_native_get_surface_transform(native, &dx, &dy);
+    Display *display = gdk_x11_display_get_xdisplay(gdk_surface_get_display(surface));
+    Window root = DefaultRootWindow(display), ignored;
+    int x, y; XWindowAttributes attr;
+    XGetWindowAttributes(display, root, &attr);
+    XTranslateCoordinates(display, gdk_x11_surface_get_xid(surface), root,
+      lround((dx + bounds.origin.x) * scale), lround((dy + bounds.origin.y) * scale), &x, &y, &ignored);
+    GTK4ShowNativeMenu(menu, NSMakeRect(x, attr.height - y - bounds.size.height * scale,
+      bounds.size.width * scale, bounds.size.height * scale), owner);
+  }
+}
 static void toolbarClicked(GtkButton *button, gpointer data)
 {
   NSToolbarItem *item = [(id)data retain];
@@ -161,22 +188,7 @@ static void toolbarClicked(GtkButton *button, gpointer data)
   if ([control isKindOfClass:[NSButton class]]) {
     NSMenu *menu = [control menu];
     if (menu) {
-      GtkNative *native = gtk_widget_get_native(GTK_WIDGET(button));
-      GtkWidget *host = GTK_WIDGET(native);
-      graphene_rect_t bounds;
-      if (gtk_widget_compute_bounds(GTK_WIDGET(button), host, &bounds)) {
-        GdkSurface *surface = gtk_native_get_surface(native);
-        int scale = gdk_surface_get_scale_factor(surface);
-        double dx, dy; gtk_native_get_surface_transform(native, &dx, &dy);
-        Display *display = gdk_x11_display_get_xdisplay(gdk_surface_get_display(surface));
-        Window root = DefaultRootWindow(display), ignored;
-        int x, y; XWindowAttributes attr;
-        XGetWindowAttributes(display, root, &attr);
-        XTranslateCoordinates(display, gdk_x11_surface_get_xid(surface), root,
-          lround((dx + bounds.origin.x) * scale), lround((dy + bounds.origin.y) * scale), &x, &y, &ignored);
-        GTK4ShowNativeMenu(menu, NSMakeRect(x, attr.height - y - bounds.size.height * scale,
-          bounds.size.width * scale, bounds.size.height * scale), [control window]);
-      }
+      toolbarShowMenuAtWidget(menu, GTK_WIDGET(button), NULL, [control window]);
     } else [(NSButton *)control performClick:nil];
     [item release]; return;
   }
@@ -188,7 +200,7 @@ static void toolbarClicked(GtkButton *button, gpointer data)
   [NSApp sendAction:[item action] to:[item target] from:item];
   [item release];
 }
-static void toolbarSearchChanged(GtkSearchEntry *entry, gpointer data)
+static void toolbarSearchChanged(GtkEditable *entry, gpointer data)
 {
   NSSearchField *field = (id)[[(NSToolbarItem *)data view] retain];
   NSString *text = [NSString stringWithUTF8String:gtk_editable_get_text(GTK_EDITABLE(entry))];
@@ -204,6 +216,29 @@ static void toolbarSearchChanged(GtkSearchEntry *entry, gpointer data)
       [delegate searchFieldDidEndSearching:field];
   }
   [field release];
+}
+static void toolbarSearchIconReleased(GtkEntry *entry, GtkEntryIconPosition icon, gpointer data)
+{
+  if (icon == GTK_ENTRY_ICON_SECONDARY) {
+    gtk_editable_set_text(GTK_EDITABLE(entry), "");
+    return;
+  }
+  NSSearchField *field = (id)[(NSToolbarItem *)data view];
+  NSMenu *template = [(NSSearchFieldCell *)[field cell] searchMenuTemplate];
+  if (!template) return;
+  NSMenu *menu = [[NSMenu alloc] initWithTitle:[template title]];
+  [menu setAutoenablesItems:[template autoenablesItems]];
+  [menu setDelegate:[template delegate]];
+  for (NSMenuItem *item in [template itemArray]) {
+    // These template tags are placeholders for the AppKit recent-search picker.
+    NSInteger tag = [item tag];
+    if (tag < NSSearchFieldRecentsTitleMenuItemTag || tag > NSSearchFieldNoRecentsMenuItemTag)
+      [menu addItem:[[item copy] autorelease]];
+  }
+  GdkRectangle rect;
+  gtk_entry_get_icon_area(entry, GTK_ENTRY_ICON_PRIMARY, &rect);
+  toolbarShowMenuAtWidget(menu, GTK_WIDGET(entry), &rect, [field window]);
+  [menu release];
 }
 static void toolbarSegmentClicked(GtkButton *button, gpointer data)
 {
@@ -373,10 +408,15 @@ static gboolean controlDefaultKey(GtkEventControllerKey *controller, guint keyva
     _nativeContent = gtk_fixed_new();
     _nativeTables = [[NSHashTable weakObjectsHashTable] retain];
     _nativeControls = [[GTK4NativeControls alloc] initWithHost:self];
-    GtkWidget *contentOverlay = gtk_overlay_new();
+    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    _nativeToolbarSearchRows = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_box_append(GTK_BOX(content), _nativeToolbarSearchRows);
+    _nativeContentOverlay = gtk_overlay_new();
+    gtk_widget_set_vexpand(_nativeContentOverlay, TRUE);
+    gtk_box_append(GTK_BOX(content), _nativeContentOverlay);
     _nativeBackground = gtk_box_new(GTK_ORIENTATION_VERTICAL,0);
     gtk_widget_add_css_class(_nativeBackground,"background");
-    gtk_overlay_set_child(GTK_OVERLAY(contentOverlay), _nativeBackground);
+    gtk_overlay_set_child(GTK_OVERLAY(_nativeContentOverlay), _nativeBackground);
     CGFloat factor=owner.userSpaceScaleFactor/MAX(1,gtk_widget_get_scale_factor(_host));
     _appKitContent=GTK4NativeWindowContentNew(self,factor);
     _appKitClip=GTK4NativeClipNew(_appKitContent);
@@ -385,11 +425,11 @@ static gboolean controlDefaultKey(GtkEventControllerKey *controller, guint keyva
     // viewport allocation from becoming a minimum for the next window size.
     // The zero-minimum container allocates the fixed layer at GTK's live size.
     GtkWidget *nativeViewport=GTK4NativeClipNewFilling(_nativeContent);
-    gtk_overlay_add_overlay(GTK_OVERLAY(contentOverlay), nativeViewport);
+    gtk_overlay_add_overlay(GTK_OVERLAY(_nativeContentOverlay), nativeViewport);
     // Native peers follow AppKit's pane allocation without imposing the last
     // allocation as a new minimum size on the entire GTK window.
-    gtk_overlay_set_measure_overlay(GTK_OVERLAY(contentOverlay), nativeViewport, FALSE);
-    gtk_window_set_child(GTK_WINDOW(_host), contentOverlay);
+    gtk_overlay_set_measure_overlay(GTK_OVERLAY(_nativeContentOverlay), nativeViewport, FALSE);
+    gtk_window_set_child(GTK_WINDOW(_host), content);
     gtk_widget_add_css_class(_host, "gnustep-native-window");
     GtkEventController *defaultKeys = gtk_event_controller_key_new();
     gtk_event_controller_set_propagation_phase(defaultKeys, GTK_PHASE_CAPTURE);
@@ -428,7 +468,10 @@ static gboolean controlDefaultKey(GtkEventControllerKey *controller, guint keyva
       [NSNumber numberWithInteger:[toolbar sizeMode]],
       [NSNumber numberWithInt:gtk_widget_get_scale_factor(_host)], nil];
     if (native) for (NSToolbarItem *item in [toolbar items]) {
-      [signature addObject:[NSArray arrayWithObjects:item, [item label] ?: @"",
+      NSView *view = [item view];
+      BOOL hasSearchOptions = [view isKindOfClass:[NSSearchField class]]
+        && [(NSSearchFieldCell *)[(NSSearchField *)view cell] searchMenuTemplate] != nil;
+      [signature addObject:[NSArray arrayWithObjects:item, [NSNumber numberWithBool:hasSearchOptions], [item label] ?: @"",
         [item toolTip] ?: @"", [NSValue valueWithPointer:[item image]],
         [NSValue valueWithPointer:[item view]], nil]];
     }
@@ -446,6 +489,9 @@ static gboolean controlDefaultKey(GtkEventControllerKey *controller, guint keyva
       if (_nativeToolbar) {
         gtk_header_bar_remove(GTK_HEADER_BAR(_header), _nativeToolbar);
         gtk_header_bar_remove(GTK_HEADER_BAR(_header), _nativeToolbarSearch);
+        GtkWidget *row;
+        while ((row = gtk_widget_get_first_child(_nativeToolbarSearchRows)))
+          gtk_box_remove(GTK_BOX(_nativeToolbarSearchRows), row);
         _nativeToolbar = _nativeToolbarItems = _nativeToolbarSearch = _nativeToolbarSelections = _toolbarOverflow = NULL;
       }
       if (native) {
@@ -519,10 +565,39 @@ static gboolean controlDefaultKey(GtkEventControllerKey *controller, guint keyva
               gtk_box_append(GTK_BOX(widget), part);
             }
           } else if ([[item view] isKindOfClass:[NSSearchField class]]) {
-            widget = gtk_search_entry_new();
-            gtk_widget_set_size_request(widget, 120, -1);
-            gtk_editable_set_text(GTK_EDITABLE(widget), [[(NSSearchField *)[item view] stringValue] UTF8String]);
-            g_signal_connect(widget, "search-changed", G_CALLBACK(toolbarSearchChanged), item);
+            NSSearchField *field = (id)[item view];
+            BOOL hasOptions = [(NSSearchFieldCell *)[field cell] searchMenuTemplate] != nil;
+            GtkWidget *entry = hasOptions ? gtk_entry_new() : gtk_search_entry_new();
+            if (hasOptions) {
+              gtk_widget_add_css_class(entry, "search");
+              gtk_entry_set_icon_from_icon_name(GTK_ENTRY(entry), GTK_ENTRY_ICON_PRIMARY, "system-search-symbolic");
+              gtk_entry_set_icon_activatable(GTK_ENTRY(entry), GTK_ENTRY_ICON_PRIMARY, TRUE);
+              gtk_entry_set_icon_tooltip_text(GTK_ENTRY(entry), GTK_ENTRY_ICON_PRIMARY,
+                [NSLocalizedString(@"Search Options", @"Search field menu") UTF8String]);
+              gtk_entry_set_icon_from_icon_name(GTK_ENTRY(entry), GTK_ENTRY_ICON_SECONDARY, "edit-clear-symbolic");
+              gtk_entry_set_icon_activatable(GTK_ENTRY(entry), GTK_ENTRY_ICON_SECONDARY, TRUE);
+              gtk_entry_set_icon_tooltip_text(GTK_ENTRY(entry), GTK_ENTRY_ICON_SECONDARY,
+                [NSLocalizedString(@"Clear Search", @"Search field clear button") UTF8String]);
+              g_signal_connect(entry, "icon-release", G_CALLBACK(toolbarSearchIconReleased), item);
+            }
+            gtk_widget_set_size_request(entry, 120, -1);
+            gtk_editable_set_text(GTK_EDITABLE(entry), [[(NSSearchField *)[item view] stringValue] UTF8String]);
+            g_object_set_data_full(G_OBJECT(entry), "appkit-search-item", [item retain], toolbarItemReleased);
+            g_signal_connect(entry, hasOptions ? "changed" : "search-changed", G_CALLBACK(toolbarSearchChanged), item);
+            widget = entry;
+            if ([item isKindOfClass:[NSSearchToolbarItem class]]) {
+              GtkWidget *bar = gtk_search_bar_new();
+              gtk_search_bar_set_child(GTK_SEARCH_BAR(bar), entry);
+              gtk_box_append(GTK_BOX(_nativeToolbarSearchRows), bar);
+
+              widget = gtk_toggle_button_new();
+              gtk_button_set_icon_name(GTK_BUTTON(widget), "system-search-symbolic");
+              gtk_widget_add_css_class(widget, "flat");
+              gtk_accessible_update_property(GTK_ACCESSIBLE(widget), GTK_ACCESSIBLE_PROPERTY_LABEL,
+                [[item label] length] ? [[item label] UTF8String] : [NSLocalizedString(@"Search", @"Toolbar search") UTF8String], -1);
+              g_object_bind_property(widget, "active", bar, "search-mode-enabled", G_BINDING_BIDIRECTIONAL);
+              g_object_set_data_full(G_OBJECT(widget), "appkit-search-entry", g_object_ref(entry), g_object_unref);
+            }
           } else {
             widget = gtk_button_new();
             gtk_widget_add_css_class(widget, "flat");
@@ -547,7 +622,7 @@ static gboolean controlDefaultKey(GtkEventControllerKey *controller, guint keyva
           }
           g_object_set_data_full(G_OBJECT(widget), "appkit-toolbar-item", [item retain], toolbarItemReleased);
           gtk_widget_set_tooltip_text(widget, [([item toolTip] ?: [item label]) UTF8String]);
-          GtkWidget *group = GTK_IS_SEARCH_ENTRY(widget) ? _nativeToolbarSearch
+          GtkWidget *group = [[item view] isKindOfClass:[NSSearchField class]] ? _nativeToolbarSearch
             : pinLeadingActions ? _nativeToolbarSelections : _nativeToolbarItems;
           gtk_box_append(GTK_BOX(group), widget);
           if (group == _nativeToolbarItems && GTK_IS_BUTTON(widget)) {
@@ -574,7 +649,12 @@ static gboolean controlDefaultKey(GtkEventControllerKey *controller, guint keyva
     if (toolbarChanged && hadSignature && hasToolbar && previousNative != native)
       difference += (native ? -1 : 1) * [[toolbar _toolbarView] _heightFromLayout];
     if (difference) [self changeWindowHeight:difference];
-    if (toolbarChanged || difference) [self layout];
+    // Keep AppKit's content below the search row as GTK reveals it.
+    CGFloat searchHeight = native ? gtk_widget_get_height(_nativeToolbarSearchRows)
+      * gtk_widget_get_scale_factor(_host) / MAX(0.001, [window userSpaceScaleFactor]) : 0;
+    BOOL searchHeightChanged = searchHeight != _toolbarSearchHeight;
+    _toolbarSearchHeight = searchHeight;
+    if (toolbarChanged || difference || searchHeightChanged) [self layout];
     if (_nativeToolbar && g_get_monotonic_time() >= _toolbarValidationTime) {
       _toolbarValidationTime = g_get_monotonic_time() + 250000;
       for (NSToolbarItem *item in [toolbar items])
@@ -611,10 +691,12 @@ static gboolean controlDefaultKey(GtkEventControllerKey *controller, guint keyva
           gtk_widget_set_sensitive(part, [control isEnabledForSegment:segment]);
         }
       }
-      if (GTK_IS_SEARCH_ENTRY(widget) && !gtk_widget_has_focus(widget) && !nativeToolbarHasFocus(self)) {
+      GtkWidget *searchEntry = GTK_IS_EDITABLE(widget) ? widget
+        : g_object_get_data(G_OBJECT(widget), "appkit-search-entry");
+      if (searchEntry && !nativeToolbarHasFocus(self)) {
         const char *text = [[(NSSearchField *)[item view] stringValue] UTF8String];
-        if (strcmp(gtk_editable_get_text(GTK_EDITABLE(widget)), text ?: ""))
-          gtk_editable_set_text(GTK_EDITABLE(widget), text ?: "");
+        if (strcmp(gtk_editable_get_text(GTK_EDITABLE(searchEntry)), text ?: ""))
+          gtk_editable_set_text(GTK_EDITABLE(searchEntry), text ?: "");
       }
     }
     }
@@ -631,12 +713,12 @@ static gboolean controlDefaultKey(GtkEventControllerKey *controller, guint keyva
     [[[window toolbar] _toolbarView] setHidden:YES];
     for (NSView *view in [self subviews])
       if (view == [window contentView]) {
-        NSRect frame = [view frame]; frame.size.height = MAX(0, frame.size.height - _toolbarExtraHeight);
+        NSRect frame = [view frame]; frame.size.height = MAX(0, frame.size.height - _toolbarExtraHeight - _toolbarSearchHeight);
         [view setFrame:frame];
       } else if ([view isKindOfClass:[NSMenuView class]]) {
-        NSPoint origin = [view frame].origin; origin.y -= _toolbarExtraHeight; [view setFrameOrigin:origin];
+        NSPoint origin = [view frame].origin; origin.y -= _toolbarExtraHeight + _toolbarSearchHeight; [view setFrameOrigin:origin];
       } else if (view == [self titlebarAccessoryArea]) {
-        NSPoint origin = [view frame].origin; origin.y -= _toolbarExtraHeight; [view setFrameOrigin:origin];
+        NSPoint origin = [view frame].origin; origin.y -= _toolbarExtraHeight + _toolbarSearchHeight; [view setFrameOrigin:origin];
       }
   } else [[[window toolbar] _toolbarView] setHidden:NO];
 }
