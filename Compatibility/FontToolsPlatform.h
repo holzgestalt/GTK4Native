@@ -13,7 +13,10 @@
 #define CFSwapInt32BigToHost be32toh
 #define CFSwapInt32HostToBig htobe32
 typedef uint8_t UInt8;
+#ifndef GS_FIXED_DEFINED
 typedef int32_t Fixed;
+#define GS_FIXED_DEFINED 1
+#endif
 #import <dispatch/dispatch.h>
 #endif
 
@@ -42,7 +45,9 @@ typedef uint32_t uint32;
 
 typedef uint32_t UInt32;
 #define kTextEncodingMacRoman 0
-#ifdef __OBJC__
+// Stand-ins for the CoreFoundation calls GSFontTools makes. Foundation.h includes
+// gnustep-corebase's CoreFoundation when it is installed, and its declarations win.
+#if defined(__OBJC__) && !defined(__COREFOUNDATION_CFDATA_H__)
 #define CFStringRef NSString *
 typedef NSData *CFDataRef;
 typedef uint32_t CFStringEncoding;
