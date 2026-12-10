@@ -108,10 +108,55 @@ static void containerDispose(GObject *object)
   gtk_widget_set_layout_manager(GTK_WIDGET(object),NULL);
   G_OBJECT_CLASS(gs_native_container_parent_class)->dispose(object);
 }
+/* A wrapping AppKit label shows as many lines as its frame holds and
+   truncates the last. GtkLabel ellipsizes a wrapping label after a fixed
+   number of lines, so that number follows the height it was given. */
+static int wrappedLineHeight(GtkWidget *label)
+{
+  int lineHeight=GPOINTER_TO_INT(g_object_get_data(G_OBJECT(label),"appkit-line-height"));
+  if (lineHeight<=0) {
+    PangoLayout *layout=gtk_widget_create_pango_layout(label,"Xg");
+    pango_layout_set_attributes(layout,gtk_label_get_attributes(GTK_LABEL(label)));
+    pango_layout_get_pixel_size(layout,NULL,&lineHeight);
+    g_object_unref(layout);
+    if (lineHeight>0) g_object_set_data(G_OBJECT(label),"appkit-line-height",GINT_TO_POINTER(lineHeight));
+  }
+  return lineHeight;
+}
+static int wrappedLines(GtkWidget *label,int height)
+{
+  int lineHeight=wrappedLineHeight(label);
+  // A last line may lose a little of its descent below the frame, as rows
+  // sized with AppKit's slightly taller lines would otherwise drop one.
+  return lineHeight>0?MAX(1,(height+lineHeight/4)/lineHeight):1;
+}
+/* A label of several lines starts at the top, beside an icon at its first
+   line; its text can need fewer lines than AppKit measured for it. A
+   single line stays centred as GNUstep draws it. */
+static void setWrappedLines(GtkWidget *label,int lines)
+{
+  if (gtk_label_get_lines(GTK_LABEL(label))!=lines) gtk_label_set_lines(GTK_LABEL(label),lines);
+  gtk_label_set_yalign(GTK_LABEL(label),lines>1?0:.5);
+}
+static gboolean fitWrappedLines(GtkWidget *label,GdkFrameClock *clock,gpointer data)
+{
+  g_object_set_data(G_OBJECT(label),"appkit-lines-pending",NULL);
+  setWrappedLines(label,wrappedLines(label,gtk_widget_get_height(label)));
+  return G_SOURCE_REMOVE;
+}
 static void containerSnapshot(GtkWidget *widget,GtkSnapshot *snapshot)
 {
-  for (GtkWidget *child=gtk_widget_get_first_child(widget);child;child=gtk_widget_get_next_sibling(child))
-    if (gtk_widget_get_visible(child)) gtk_widget_snapshot_child(widget,child,snapshot);
+  for (GtkWidget *child=gtk_widget_get_first_child(widget);child;child=gtk_widget_get_next_sibling(child)) {
+    if (!gtk_widget_get_visible(child)) continue;
+    // A label's line count changes before the next layout, not while drawing.
+    if (g_object_get_data(G_OBJECT(child),"appkit-wrapping-label")
+        && !g_object_get_data(G_OBJECT(child),"appkit-lines-pending")
+        && gtk_label_get_lines(GTK_LABEL(child))!=wrappedLines(child,gtk_widget_get_height(child))) {
+      g_object_set_data(G_OBJECT(child),"appkit-lines-pending",GINT_TO_POINTER(1));
+      gtk_widget_add_tick_callback(child,fitWrappedLines,NULL,NULL);
+    }
+    gtk_widget_snapshot_child(widget,child,snapshot);
+  }
 }
 static void gs_native_container_class_init(GSNativeContainerClass *cls)
 {
@@ -1148,6 +1193,12 @@ static void gs_split_pane_slot_init(GSSplitPaneSlot *slot) {}
         : [field alignment] == NSCenterTextAlignment ? .5 : 0);
       gtk_label_set_ellipsize(GTK_LABEL(widget), PANGO_ELLIPSIZE_END);
 		gtk_label_set_single_line_mode(GTK_LABEL(widget), [[field cell] usesSingleLineMode]);
+      if ([[field cell] wraps] && ![[field cell] usesSingleLineMode]) {
+        // AppKit wraps such a label within its frame.
+        gtk_label_set_wrap(GTK_LABEL(widget), TRUE);
+        gtk_label_set_wrap_mode(GTK_LABEL(widget), PANGO_WRAP_WORD_CHAR);
+        g_object_set_data(G_OBJECT(widget), "appkit-wrapping-label", GINT_TO_POINTER(1));
+      }
       gtk_label_set_selectable(GTK_LABEL(widget), [field isSelectable]);
       PangoAttrList *attrs = pango_attr_list_new();
       NSFont *font = [field font];
@@ -1160,6 +1211,8 @@ static void gs_split_pane_slot_init(GSSplitPaneSlot *slot) {}
         pango_attr_list_insert(attrs, pango_attr_size_new_absolute([font pointSize] * _scale * PANGO_SCALE));
       }
       gtk_label_set_attributes(GTK_LABEL(widget), attrs);
+      if (g_object_get_data(G_OBJECT(widget), "appkit-wrapping-label"))
+        setWrappedLines(widget, wrappedLines(widget, lround(NSHeight([field frame]) * _scale)));
       pango_attr_list_unref(attrs);
     }
   } else if ([view isKindOfClass:[NSImageView class]]) {
