@@ -573,6 +573,17 @@ static void buttonContent(GtkWidget *widget, NSString *title, NSImage *image,
     if(symbol) {
       picture=gtk_image_new_from_icon_name(symbol);
       gtk_image_set_pixel_size(GTK_IMAGE(picture),MAX(1,lround(16*scale)));
+    } else if (image.isTemplate) {
+      // A template image (a system symbol, say) the icon theme has no icon
+      // for: at its own size, not scaled to fit 20 units, and coloured by
+      // GTK as the icons are.
+      GdkPaintable *paintable = GTK4NativeTemplatePaintableForImage(image, scale);
+      if (paintable) {
+        picture = gtk_image_new_from_paintable(paintable);
+        gtk_image_set_pixel_size(GTK_IMAGE(picture), MAX(gdk_paintable_get_intrinsic_width(paintable),
+          gdk_paintable_get_intrinsic_height(paintable)));
+        g_object_unref(paintable);
+      }
     } else {
       GdkTexture *texture = imageTexture(image);
       if (texture) {
