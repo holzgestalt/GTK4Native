@@ -21,6 +21,7 @@ static Window menuOwnerWindow(NSWindow *owner)
   GtkWidget *popover;
   GSimpleActionGroup *actions;
   NSMutableArray *items;
+  NSMutableArray *submenuItems;
   NSDictionary *selection;
   BOOL closed;
   BOOL keyboardDismissal;
@@ -28,6 +29,8 @@ static Window menuOwnerWindow(NSWindow *owner)
   guint submenuCount;
 }
 - (GMenu *)modelForMenu:(NSMenu *)menu;
+- (GMenuItem *)nativeItem:(NSMenuItem *)item inMenu:(NSMenu *)menu;
+- (void)activateItemAtIndex:(NSUInteger)index;
 @end
 
 static void nativeMenuClosed(GtkPopover *popover, gpointer data)
@@ -39,13 +42,8 @@ static void nativeMenuClosed(GtkPopover *popover, gpointer data)
 }
 static void nativeMenuActivated(GSimpleAction *action, GVariant *parameter, gpointer data)
 {
-  GTK4MenuSession *session = data;
-  // GTK may emit closed before activating the chosen action.
-  if (session->selection) return;
   NSUInteger index = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(action), "menu-index"));
-  session->selection = [[session->items objectAtIndex:index] retain];
-  gtk_popover_popdown(GTK_POPOVER(session->popover));
-  session->closed = YES;
+  [(GTK4MenuSession *)data activateItemAtIndex:index];
 }
 static gboolean nativeMenuKeyPressed(GtkEventControllerKey *controller, guint keyval,
                                     guint keycode, GdkModifierType state, gpointer data)
@@ -70,12 +68,23 @@ static gboolean nativeMenuShortcut(GtkWidget *widget, GVariant *arguments, gpoin
   return TRUE;
 }
 
+static GdkModifierType modifiersForMask(NSUInteger mask)
+{
+  GdkModifierType modifiers = 0;
+  if (mask & NSCommandKeyMask) modifiers |= GDK_ALT_MASK;
+  if (mask & NSAlternateKeyMask) modifiers |= GDK_ALT_MASK;
+  if (mask & NSControlKeyMask) modifiers |= GDK_CONTROL_MASK;
+  if (mask & NSShiftKeyMask) modifiers |= GDK_SHIFT_MASK;
+  return modifiers;
+}
+
 @implementation GTK4MenuSession
 - (id)init
 {
   self = [super init];
   if (self) {
     items = [NSMutableArray new];
+    submenuItems = [NSMutableArray new];
     actions = g_simple_action_group_new();
   }
   return self;
@@ -84,8 +93,74 @@ static gboolean nativeMenuShortcut(GtkWidget *widget, GVariant *arguments, gpoin
 {
   [selection release];
   [items release];
+  [submenuItems release];
   g_object_unref(actions);
   [super dealloc];
+}
+- (void)activateItemAtIndex:(NSUInteger)index
+{
+  // GTK may emit closed before activating the chosen action.
+  if (selection) return;
+  selection = [[items objectAtIndex:index] retain];
+  gtk_popover_popdown(GTK_POPOVER(popover));
+  closed = YES;
+}
+- (GMenuItem *)nativeItem:(NSMenuItem *)item inMenu:(NSMenu *)menu
+{
+  // GMenu labels use '_' as a mnemonic marker; preserve literal underscores.
+  NSString *label = [[item title] stringByReplacingOccurrencesOfString:@"_" withString:@"__"];
+  GMenuItem *nativeItem;
+  if ([item hasSubmenu]) {
+    GMenu *submenu = [self modelForMenu:[item submenu]];
+    nativeItem = g_menu_item_new_submenu([label UTF8String], G_MENU_MODEL(submenu));
+    g_object_unref(submenu);
+    NSString *name = [NSString stringWithFormat:@"submenu%u", submenuCount++];
+    [submenuItems addObject:item];
+    NSString *detailed = [@"native." stringByAppendingString:name];
+    GSimpleAction *openAction = g_simple_action_new_stateful([name UTF8String], NULL,
+      g_variant_new_boolean(FALSE));
+    g_simple_action_set_enabled(openAction, [item isEnabled]);
+    g_signal_connect(openAction, "change-state", G_CALLBACK(nativeSubmenuState), NULL);
+    g_action_map_add_action(G_ACTION_MAP(actions), G_ACTION(openAction));
+    g_menu_item_set_attribute(nativeItem, "submenu-action", "s", [detailed UTF8String]);
+    g_object_unref(openAction);
+  } else {
+    NSUInteger index = [items count];
+    NSString *name = [NSString stringWithFormat:@"item%lu", (unsigned long)index];
+    NSString *detailed = [@"native." stringByAppendingString:name];
+    [items addObject:@{@"menu":menu, @"item":item}];
+    GSimpleAction *action = [item state] == NSOnState ?
+      g_simple_action_new_stateful([name UTF8String], NULL, g_variant_new_boolean(TRUE)) :
+      g_simple_action_new([name UTF8String], NULL);
+    g_simple_action_set_enabled(action, [item isEnabled]);
+    g_object_set_data(G_OBJECT(action), "menu-index", GUINT_TO_POINTER((guint)index));
+    g_signal_connect(action, "activate", G_CALLBACK(nativeMenuActivated), self);
+    g_action_map_add_action(G_ACTION_MAP(actions), G_ACTION(action));
+    nativeItem = g_menu_item_new([label UTF8String], [detailed UTF8String]);
+    NSString *key = [item keyEquivalent];
+    // Shortcuts are only needed while a popup holds the keyboard grab.
+    if ([key length] && !popover) {
+      char *accel = gtk_accelerator_name(gdk_unicode_to_keyval(g_utf8_get_char([key UTF8String])),
+        modifiersForMask([item keyEquivalentModifierMask]));
+      g_menu_item_set_attribute(nativeItem, "accel", "s", accel);
+      g_free(accel);
+    } else if ([key length]) {
+      GdkModifierType modifiers = modifiersForMask([item keyEquivalentModifierMask]);
+      gunichar keyval = g_utf8_get_char([key UTF8String]);
+      GtkShortcutController *controller = GTK_SHORTCUT_CONTROLLER(gtk_shortcut_controller_new());
+      gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(controller), GTK_PHASE_CAPTURE);
+      GtkShortcut *shortcut = gtk_shortcut_new(
+        gtk_keyval_trigger_new(gdk_unicode_to_keyval(keyval), modifiers),
+        gtk_callback_action_new(nativeMenuShortcut, g_object_ref(action), g_object_unref));
+      gtk_shortcut_controller_add_shortcut(controller, shortcut);
+      gtk_widget_add_controller(popover, GTK_EVENT_CONTROLLER(controller));
+      char *accel = gtk_accelerator_name(gdk_unicode_to_keyval(keyval), modifiers);
+      g_menu_item_set_attribute(nativeItem, "accel", "s", accel);
+      g_free(accel);
+    }
+    g_object_unref(action);
+  }
+  return nativeItem;
 }
 - (GMenu *)modelForMenu:(NSMenu *)menu
 {
@@ -102,57 +177,7 @@ static gboolean nativeMenuShortcut(GtkWidget *widget, GVariant *arguments, gpoin
       }
       continue;
     }
-    // GMenu labels use '_' as a mnemonic marker; preserve literal underscores.
-    NSString *label = [[item title] stringByReplacingOccurrencesOfString:@"_" withString:@"__"];
-    GMenuItem *nativeItem;
-    if ([item hasSubmenu]) {
-      GMenu *submenu = [self modelForMenu:[item submenu]];
-      nativeItem = g_menu_item_new_submenu([label UTF8String], G_MENU_MODEL(submenu));
-      g_object_unref(submenu);
-      NSString *name = [NSString stringWithFormat:@"submenu%u", submenuCount++];
-      NSString *detailed = [@"native." stringByAppendingString:name];
-      GSimpleAction *openAction = g_simple_action_new_stateful([name UTF8String], NULL,
-        g_variant_new_boolean(FALSE));
-      g_simple_action_set_enabled(openAction, [item isEnabled]);
-      g_signal_connect(openAction, "change-state", G_CALLBACK(nativeSubmenuState), NULL);
-      g_action_map_add_action(G_ACTION_MAP(actions), G_ACTION(openAction));
-      g_menu_item_set_attribute(nativeItem, "submenu-action", "s", [detailed UTF8String]);
-      g_object_unref(openAction);
-    } else {
-      NSUInteger index = [items count];
-      NSString *name = [NSString stringWithFormat:@"item%lu", (unsigned long)index];
-      NSString *detailed = [@"native." stringByAppendingString:name];
-      [items addObject:@{@"menu":menu, @"item":item}];
-      GSimpleAction *action = [item state] == NSOnState ?
-        g_simple_action_new_stateful([name UTF8String], NULL, g_variant_new_boolean(TRUE)) :
-        g_simple_action_new([name UTF8String], NULL);
-      g_simple_action_set_enabled(action, [item isEnabled]);
-      g_object_set_data(G_OBJECT(action), "menu-index", GUINT_TO_POINTER((guint)index));
-      g_signal_connect(action, "activate", G_CALLBACK(nativeMenuActivated), self);
-      g_action_map_add_action(G_ACTION_MAP(actions), G_ACTION(action));
-      nativeItem = g_menu_item_new([label UTF8String], [detailed UTF8String]);
-      NSString *key = [item keyEquivalent];
-      if ([key length]) {
-        NSUInteger mask = [item keyEquivalentModifierMask];
-        GdkModifierType modifiers = 0;
-        if (mask & NSCommandKeyMask) modifiers |= GDK_ALT_MASK;
-        if (mask & NSAlternateKeyMask) modifiers |= GDK_ALT_MASK;
-        if (mask & NSControlKeyMask) modifiers |= GDK_CONTROL_MASK;
-        if (mask & NSShiftKeyMask) modifiers |= GDK_SHIFT_MASK;
-        gunichar keyval = g_utf8_get_char([key UTF8String]);
-        GtkShortcutController *controller = GTK_SHORTCUT_CONTROLLER(gtk_shortcut_controller_new());
-        gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(controller), GTK_PHASE_CAPTURE);
-        GtkShortcut *shortcut = gtk_shortcut_new(
-          gtk_keyval_trigger_new(gdk_unicode_to_keyval(keyval), modifiers),
-          gtk_callback_action_new(nativeMenuShortcut, g_object_ref(action), g_object_unref));
-        gtk_shortcut_controller_add_shortcut(controller, shortcut);
-        gtk_widget_add_controller(popover, GTK_EVENT_CONTROLLER(controller));
-        char *accel = gtk_accelerator_name(gdk_unicode_to_keyval(keyval), modifiers);
-        g_menu_item_set_attribute(nativeItem, "accel", "s", accel);
-        g_free(accel);
-      }
-      g_object_unref(action);
-    }
+    GMenuItem *nativeItem = [self nativeItem:item inMenu:menu];
     g_menu_append_item(section, nativeItem);
     g_object_unref(nativeItem);
   }
@@ -178,6 +203,140 @@ static BOOL nativeKeyMappingsSupported(void)
   }
   return YES;
 }
+
+static void releaseMenu(gpointer data) { [(id)data release]; }
+
+// What the GMenu model shows of a menu. Enabled states are left out: AppKit
+// validates those on every press, and the bar refreshes them in place.
+static NSArray *menuSignature(NSMenu *menu)
+{
+  NSMutableArray *signature = [NSMutableArray array];
+  for (NSMenuItem *item in [menu itemArray]) {
+    BOOL hidden = [item respondsToSelector:@selector(isHidden)] && [(id)item isHidden];
+    [signature addObject:@[[item title] ?: @"", [item keyEquivalent] ?: @"",
+      @([item keyEquivalentModifierMask]), @([item state]), @(hidden), @([item isSeparatorItem]),
+      [item hasSubmenu] ? menuSignature([item submenu]) : [NSNull null]]];
+  }
+  return signature;
+}
+
+static gboolean performMenuItem(gpointer data)
+{
+  NSDictionary *entry = data;
+  NSMenu *menu = [entry objectForKey:@"menu"];
+  NSInteger index = [menu indexOfItem:[entry objectForKey:@"item"]];
+  if (index >= 0 && index < [menu numberOfItems]) [menu performActionForItemAtIndex:index];
+  return G_SOURCE_REMOVE;
+}
+
+// A GtkPopoverMenuBar for a window's menu. It keeps one model while the
+// menu's structure is unchanged, so an open menu isn't replaced under the
+// pointer.
+@interface GTK4MainMenuBar : GTK4MenuSession
+{
+@public
+  GtkWidget *bar;
+  NSArray *signature;
+}
+- (void)setMenu:(NSMenu *)menu;
+- (void)refreshEnabledStates;
+@end
+
+static void mainMenuBarPressed(GtkGestureClick *gesture, int presses, double x, double y, gpointer data)
+{
+  [(GTK4MainMenuBar *)data refreshEnabledStates];
+}
+
+@implementation GTK4MainMenuBar
+- (id)init
+{
+  if ((self = [super init])) {
+    bar = gtk_popover_menu_bar_new_from_model(NULL);
+    g_object_ref_sink(bar);
+    gtk_widget_insert_action_group(bar, "native", G_ACTION_GROUP(actions));
+    GtkGesture *press = gtk_gesture_click_new();
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(press), GTK_PHASE_CAPTURE);
+    g_signal_connect(press, "pressed", G_CALLBACK(mainMenuBarPressed), self);
+    gtk_widget_add_controller(bar, GTK_EVENT_CONTROLLER(press));
+  }
+  return self;
+}
+- (void)dealloc
+{
+  g_signal_handlers_disconnect_by_data(bar, self);
+  g_object_unref(bar);
+  [signature release];
+  [super dealloc];
+}
+- (void)setMenu:(NSMenu *)menu
+{
+  NSArray *current = menuSignature(menu);
+  if ([current isEqual:signature]) return;
+  [signature release]; signature = [current retain];
+  [items removeAllObjects];
+  [submenuItems removeAllObjects];
+  submenuCount = 0;
+  g_object_unref(actions);
+  actions = g_simple_action_group_new();
+  gtk_widget_insert_action_group(bar, "native", G_ACTION_GROUP(actions));
+  GMenu *model = g_menu_new();
+  GMenu *firstSubmenu = NULL;
+  // A GTK menu bar shows only submenus. AppKit's horizontal menu moves items
+  // like Hide and Quit to the top level; list them at the end of the first menu.
+  GMenu *plainItems = g_menu_new();
+  for (NSMenuItem *item in [menu itemArray]) {
+    if ([item respondsToSelector:@selector(isHidden)] && [(id)item isHidden]) continue;
+    if ([item isSeparatorItem]) continue;
+    if (![item hasSubmenu]) {
+      GMenuItem *nativeItem = [self nativeItem:item inMenu:menu];
+      g_menu_append_item(plainItems, nativeItem);
+      g_object_unref(nativeItem);
+      continue;
+    }
+    NSString *label = [[item title] stringByReplacingOccurrencesOfString:@"_" withString:@"__"];
+    GMenu *submenu = [self modelForMenu:[item submenu]];
+    if (!firstSubmenu) firstSubmenu = g_object_ref(submenu);
+    g_menu_append_submenu(model, [label UTF8String], G_MENU_MODEL(submenu));
+    g_object_unref(submenu);
+  }
+  if (g_menu_model_get_n_items(G_MENU_MODEL(plainItems))) {
+    if (firstSubmenu) g_menu_append_section(firstSubmenu, NULL, G_MENU_MODEL(plainItems));
+    else g_menu_append_submenu(model, [[[NSProcessInfo processInfo] processName] UTF8String], G_MENU_MODEL(plainItems));
+  }
+  if (firstSubmenu) g_object_unref(firstSubmenu);
+  g_object_unref(plainItems);
+  gtk_popover_menu_bar_set_menu_model(GTK_POPOVER_MENU_BAR(bar), G_MENU_MODEL(model));
+  g_object_unref(model);
+}
+- (void)refreshEnabledStates
+{
+  NSMutableSet *menus = [NSMutableSet set];
+  for (NSDictionary *entry in items) [menus addObject:[entry objectForKey:@"menu"]];
+  for (NSMenuItem *item in submenuItems) if ([item menu]) [menus addObject:[item menu]];
+  for (NSMenu *menu in menus) [menu update];
+  for (NSUInteger index = 0; index < [items count]; index++) {
+    GAction *action = g_action_map_lookup_action(G_ACTION_MAP(actions),
+      [[NSString stringWithFormat:@"item%lu", (unsigned long)index] UTF8String]);
+    if (action) g_simple_action_set_enabled(G_SIMPLE_ACTION(action),
+      [[[items objectAtIndex:index] objectForKey:@"item"] isEnabled]);
+  }
+  for (NSUInteger index = 0; index < [submenuItems count]; index++) {
+    GAction *action = g_action_map_lookup_action(G_ACTION_MAP(actions),
+      [[NSString stringWithFormat:@"submenu%lu", (unsigned long)index] UTF8String]);
+    if (action) g_simple_action_set_enabled(G_SIMPLE_ACTION(action), [[submenuItems objectAtIndex:index] isEnabled]);
+  }
+}
+// GTK closes the menu itself; run the action once it has.
+- (void)activateItemAtIndex:(NSUInteger)index
+{
+  g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, performMenuItem,
+    [[items objectAtIndex:index] retain], releaseMenu);
+}
+@end
+
+GtkWidget *GTK4NativeMainMenuBarWidget(id bar) { return ((GTK4MainMenuBar *)bar)->bar; }
+id GTK4NativeMainMenuBarNew(void) { return [GTK4MainMenuBar new]; }
+void GTK4NativeMainMenuBarSetMenu(id bar, NSMenu *menu) { [(GTK4MainMenuBar *)bar setMenu:menu]; }
 
 // GMenu can't hold an AppKit view: AppKit shows menus that have one.
 static BOOL menuHasItemView(NSMenu *menu)

@@ -117,6 +117,10 @@ void GTK4NativeRoundWindowCorners(GtkWidget *window, gpointer unused)
   gsk_render_node_unref(node);
 }
 
+@interface NSWindow (GTK4NativeMenuPrivate)
+- (GSWindowDecorationView *)windowView;
+@end
+
 @implementation GTK4NativeTheme
 // GTK marks default actions with its native suggested-action style. The
 // inherited GNUstep return-arrow bitmap is not part of the button content.
@@ -693,6 +697,15 @@ static void setNativeColors(NSColorList *list, GtkWidget *widget)
       return [NSColor colorWithCalibratedRed:color.red green:color.green blue:color.blue alpha:color.alpha];
   }
   return [super colorNamed:name state:state];
+}
+// AppKit still lays out its in-window menu; hosted windows show a native
+// GTK menu bar over it.
+- (void)setMenu:(NSMenu *)menu forWindow:(NSWindow *)window
+{
+  [super setMenu:menu forWindow:window];
+  GSWindowDecorationView *view = [window windowView];
+  if (_available && [view isKindOfClass:[GTK4NativeWindowDecorationView class]])
+    [(GTK4NativeWindowDecorationView *)view setNativeMainMenu:[window menu]];
 }
 - (BOOL)trackMenuView:(NSMenuView *)view withEvent:(NSEvent *)event
 {

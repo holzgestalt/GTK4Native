@@ -26,6 +26,9 @@ clang $(gnustep-config --objc-flags) fallback-test.m \
 clang $(gnustep-config --objc-flags) $(pkg-config --cflags gtk4-x11) native-menu-test.m \
   -o "$test_build_dir/native-menu-test" "${theme_libs[@]}" $(gnustep-config --gui-libs) \
   $(pkg-config --libs gtk4-x11) -ldl
+clang $(gnustep-config --objc-flags) $(pkg-config --cflags gtk4-x11) native-menubar-test.m \
+  -o "$test_build_dir/native-menubar-test" "${theme_libs[@]}" $(gnustep-config --gui-libs) \
+  $(pkg-config --libs gtk4-x11)
 clang $(gnustep-config --objc-flags) $(pkg-config --cflags gtk4) native-file-panel-test.m \
   -o "$test_build_dir/native-file-panel-test" "${theme_libs[@]}" $(gnustep-config --gui-libs) $(pkg-config --libs gtk4)
 clang $(gnustep-config --objc-flags) $(pkg-config --cflags gtk4) native-scroller-test.m \
@@ -52,6 +55,7 @@ for theme in Adwaita Adwaita:dark; do
   # Native entry widgets are covered by native-view and native-window tests.
   GTK4_NATIVE_WINDOWS=0 GTK_THEME="$theme" xvfb-run -a "$test_build_dir/integration-test"
   GTK_THEME="$theme" xvfb-run -a timeout 15s "$test_build_dir/native-menu-test"
+  G_DEBUG=fatal-criticals GTK_THEME="$theme" xvfb-run -a timeout 15s "$test_build_dir/native-menubar-test"
 done
 GDK_BACKEND=wayland WAYLAND_DISPLAY=gnustep-test-unavailable \
   xvfb-run -a timeout 15s "$test_build_dir/fallback-test"
