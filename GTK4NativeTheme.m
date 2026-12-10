@@ -477,6 +477,31 @@ static void setNativeColors(NSColorList *list, GtkWidget *widget)
   CGFloat sourceScale=view.window?view.window.userSpaceScaleFactor:[[NSScreen mainScreen] userSpaceScaleFactor];
   return MAX(minimum,natural)*nativeScale/MAX(.001,sourceScale);
 }
+// GSTabBar shows a GtkNotebook's tabs: give it their height, measured from
+// a notebook with one tab like the bar's (a label and a close button).
+- (CGFloat)tabBarHeight
+{
+  if(!_available) return [super tabBarHeight];
+  static int height=0;
+  if(height==0) {
+    GtkWidget *notebook=g_object_ref_sink(gtk_notebook_new());
+    gtk_notebook_set_show_border(GTK_NOTEBOOK(notebook),FALSE);
+    GtkWidget *tab=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,6);
+    GtkWidget *close=gtk_button_new_from_icon_name("window-close-symbolic");
+    gtk_widget_add_css_class(close,"flat"); gtk_widget_add_css_class(close,"circular");
+    gtk_box_append(GTK_BOX(tab),gtk_label_new("Tab"));
+    gtk_box_append(GTK_BOX(tab),close);
+    gtk_notebook_append_page(GTK_NOTEBOOK(notebook),gtk_box_new(GTK_ORIENTATION_VERTICAL,0),tab);
+    int minimum=0,natural=0;
+    gtk_widget_measure(notebook,GTK_ORIENTATION_VERTICAL,-1,&minimum,&natural,NULL,NULL);
+    g_object_unref(notebook);
+    height=MAX(minimum,natural);
+  }
+  if(height<=0) return [super tabBarHeight];
+  CGFloat nativeScale=gtk_widget_get_scale_factor(_renderer.window);
+  CGFloat sourceScale=[[NSScreen mainScreen] userSpaceScaleFactor];
+  return height*nativeScale/MAX(.001,sourceScale);
+}
 - (BOOL)drawSplitViewDividerInRect:(NSRect)rect inView:(NSSplitView *)view
 {
   // A GtkPaned owns the separator of a split it hosts. AppKit draws the

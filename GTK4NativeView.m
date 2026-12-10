@@ -4,6 +4,8 @@
 #import "GTK4NativeImages.h"
 #import "GTK4NativeStepper.h"
 #import "GTK4NativeTable.h"
+#import "GTK4NativeMenu.h"
+#import <GNUstepGUI/GSTabBar.h>
 #include <objc/runtime.h>
 static char layoutInputKey;
 // Retain the initial spring/strut coordinate system across native scene
@@ -311,7 +313,8 @@ static BOOL containerView(NSView *view)
 static BOOL customView(NSView *view)
 {
   if (!GTK4NativeCanWrapView(view) || containerView(view)) return NO;
-  Class base = [view isKindOfClass:[NSTabView class]] ? [NSTabView class]
+  Class base = [view isKindOfClass:[GSTabBar class]] ? [GSTabBar class]
+    : [view isKindOfClass:[NSTabView class]] ? [NSTabView class]
     : [view isKindOfClass:[NSBox class]] ? [NSBox class]
     : [view isKindOfClass:[NSComboBox class]] ? [NSComboBox class]
     : [view isKindOfClass:[NSStepper class]] ? [NSStepper class]
@@ -360,6 +363,14 @@ static void splitPositionChanged(GObject *paned,GParamSpec *spec,gpointer bridge
 - (void)sliderChanged:(GtkWidget *)widget;
 - (void)stepperChanged:(GtkWidget *)widget;
 - (void)tabChanged:(GtkWidget *)stack;
+- (void)synchronizeTabBar:(GSTabBar *)bar widget:(GtkWidget *)widget;
+- (void)tabBar:(GtkWidget *)notebook switchedTo:(guint)index;
+- (void)tabBar:(GtkWidget *)notebook reordered:(GtkWidget *)page to:(guint)index;
+- (void)tabBarClose:(GtkWidget *)button;
+- (void)tabBarAdd:(GtkWidget *)button;
+- (void)scheduleTabBarSynchronization;
+- (void)showTabBarMenu:(NSMenu *)menu inNotebook:(GtkWidget *)notebook x:(double)x y:(double)y;
+- (void)tabBar:(GtkWidget *)notebook pressed:(GtkGesture *)gesture x:(double)x y:(double)y;
 - (void)reflectNativeGeometry;
 @end
 static void entryChanged(GtkEditable *editable, gpointer bridge) { [(GTK4NativeView *)bridge entryChanged:GTK_WIDGET(editable)]; }
@@ -456,6 +467,54 @@ static gboolean progressTick(GtkWidget *widget,GdkFrameClock *clock,gpointer unu
 }
 static void tabChanged(GObject *stack,GParamSpec *spec,gpointer bridge)
 { [(GTK4NativeView *)bridge tabChanged:GTK_WIDGET(stack)]; }
+// GSTabBar: a GtkNotebook whose pages are empty, so only its tabs show.
+// The application's own views show the selected document.
+static BOOL tabBarSyncing(GtkWidget *notebook)
+{ return g_object_get_data(G_OBJECT(notebook),"appkit-tab-syncing")!=NULL; }
+static void tabBarSwitched(GtkNotebook *notebook,GtkWidget *page,guint index,gpointer bridge)
+{ if(!tabBarSyncing(GTK_WIDGET(notebook))) [(GTK4NativeView *)bridge tabBar:GTK_WIDGET(notebook) switchedTo:index]; }
+static void tabBarReordered(GtkNotebook *notebook,GtkWidget *page,guint index,gpointer bridge)
+{ if(!tabBarSyncing(GTK_WIDGET(notebook))) [(GTK4NativeView *)bridge tabBar:GTK_WIDGET(notebook) reordered:page to:index]; }
+static void tabBarCloseClicked(GtkButton *button,gpointer bridge)
+{ [(GTK4NativeView *)bridge tabBarClose:GTK_WIDGET(button)]; }
+static void tabBarAddClicked(GtkButton *button,gpointer bridge)
+{ [(GTK4NativeView *)bridge tabBarAdd:GTK_WIDGET(button)]; }
+static void tabBarPressed(GtkGestureClick *gesture,int presses,double x,double y,gpointer bridge)
+{
+  GtkWidget *notebook=gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture));
+  [(GTK4NativeView *)bridge tabBar:notebook pressed:GTK_GESTURE(gesture) x:x y:y];
+}
+// The tab under a point: the item of the tab label that contains it.
+static GSTabBarItem *tabBarItemAt(GtkWidget *notebook,double x,double y)
+{
+  for(GtkWidget *w=gtk_widget_pick(notebook,x,y,GTK_PICK_DEFAULT);w && w!=notebook;w=gtk_widget_get_parent(w)) {
+    GSTabBarItem *item=g_object_get_data(G_OBJECT(w),"appkit-tab-item");
+    if(item) return item;
+  }
+  return nil;
+}
+static GtkWidget *tabBarLabelNew(GTK4NativeView *bridge)
+{
+  GtkWidget *tab=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,6);
+  GtkWidget *image=gtk_image_new();
+  gtk_image_set_pixel_size(GTK_IMAGE(image),16);
+  GtkWidget *label=gtk_label_new(NULL);
+  gtk_label_set_ellipsize(GTK_LABEL(label),PANGO_ELLIPSIZE_END);
+  gtk_label_set_max_width_chars(GTK_LABEL(label),24);
+  gtk_widget_set_hexpand(label,TRUE);
+  GtkWidget *close=gtk_button_new_from_icon_name("window-close-symbolic");
+  gtk_widget_add_css_class(close,"flat");
+  gtk_widget_add_css_class(close,"circular");
+  gtk_widget_set_focusable(close,FALSE);
+  gtk_widget_set_valign(close,GTK_ALIGN_CENTER);
+  gtk_widget_set_tooltip_text(close,"Close Tab");
+  g_signal_connect(close,"clicked",G_CALLBACK(tabBarCloseClicked),bridge);
+  gtk_box_append(GTK_BOX(tab),image); gtk_box_append(GTK_BOX(tab),label); gtk_box_append(GTK_BOX(tab),close);
+  g_object_set_data(G_OBJECT(tab),"appkit-tab-image",image);
+  g_object_set_data(G_OBJECT(tab),"appkit-tab-label",label);
+  g_object_set_data(G_OBJECT(tab),"appkit-tab-close",close);
+  return tab;
+}
 static void scrollChanged(GtkAdjustment *adjustment,gpointer bridge)
 {
   GtkWidget *widget=g_object_get_data(G_OBJECT(adjustment),"appkit-scroll-widget");
@@ -839,7 +898,8 @@ static void gs_split_pane_slot_init(GSSplitPaneSlot *slot) {}
   if([view isKindOfClass:[NSPathControl class]]) return [(NSPathControl *)view pathStyle]==NSPathStyleStandard;
   BOOL control = [view isKindOfClass:[NSColorWell class]] || [view isKindOfClass:[NSTabView class]] || [view isKindOfClass:[NSBox class]] || [view isKindOfClass:[NSStepper class]] || [view isKindOfClass:[NSSlider class]] || [view isKindOfClass:[NSProgressIndicator class]] || [view isKindOfClass:[NSTextField class]] || [view isKindOfClass:[NSImageView class]]
     || [view isKindOfClass:[NSButton class]] || [view isKindOfClass:[NSSwitch class]]
-    || [view isKindOfClass:[NSSegmentedControl class]] || [view isKindOfClass:[NSMatrix class]];
+    || [view isKindOfClass:[NSSegmentedControl class]] || [view isKindOfClass:[NSMatrix class]]
+    || [view isKindOfClass:[GSTabBar class]];
   if([view isKindOfClass:[NSBox class]]) {
     NSBox *box=(id)view;
     // Explicit colors/custom borders have no GtkFrame equivalent.
@@ -862,6 +922,7 @@ static void gs_split_pane_slot_init(GSSplitPaneSlot *slot) {}
       if (![cell isKindOfClass:[NSButtonCell class]] || !radioCell((id)cell)) return NO;
   }
   Class base = [view isKindOfClass:[NSColorWell class]] ? [NSColorWell class]
+    : [view isKindOfClass:[GSTabBar class]] ? [GSTabBar class]
     : [view isKindOfClass:[NSTabView class]] ? [NSTabView class]
     : [view isKindOfClass:[NSBox class]] ? [NSBox class]
     : [view isKindOfClass:[NSComboBox class]] ? [NSComboBox class]
@@ -1134,6 +1195,27 @@ static void gs_split_pane_slot_init(GSSplitPaneSlot *slot) {}
   else if ([view isKindOfClass:[NSPathControl class]]) {
     widget=gtk_box_new(GTK_ORIENTATION_HORIZONTAL,0);
     pathContent(widget,(NSPathControl *)view,self,_scale);
+  }
+  else if ([view isKindOfClass:[GSTabBar class]] && !customView(view)) {
+    widget=gtk_notebook_new();
+    gtk_notebook_set_scrollable(GTK_NOTEBOOK(widget),TRUE);
+    gtk_notebook_set_show_border(GTK_NOTEBOOK(widget),FALSE);
+    gtk_widget_set_valign(widget,GTK_ALIGN_START);
+    g_object_set_data(G_OBJECT(widget),"appkit-view",view);
+    GtkWidget *add=gtk_button_new_from_icon_name("tab-new-symbolic");
+    gtk_widget_add_css_class(add,"flat");
+    gtk_widget_set_valign(add,GTK_ALIGN_CENTER);
+    gtk_widget_set_tooltip_text(add,"New Tab");
+    g_object_set_data(G_OBJECT(add),"appkit-tab-notebook",widget);
+    g_signal_connect(add,"clicked",G_CALLBACK(tabBarAddClicked),self);
+    gtk_notebook_set_action_widget(GTK_NOTEBOOK(widget),add,GTK_PACK_END);
+    g_signal_connect(widget,"switch-page",G_CALLBACK(tabBarSwitched),self);
+    g_signal_connect(widget,"page-reordered",G_CALLBACK(tabBarReordered),self);
+    GtkGesture *click=gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click),0);
+    g_signal_connect(click,"pressed",G_CALLBACK(tabBarPressed),self);
+    gtk_widget_add_controller(widget,GTK_EVENT_CONTROLLER(click));
+    [self synchronizeTabBar:(GSTabBar *)view widget:widget];
   }
   else if (customView(view) || drawingLeaf(view)) widget=GTK4NativeCustomViewNew(view,_scale);
   else if ([view isKindOfClass:[NSComboBox class]]) {
@@ -1581,6 +1663,7 @@ static void gs_split_pane_slot_init(GSSplitPaneSlot *slot) {}
       gtk_widget_set_size_request(widget,ruler.orientation==NSVerticalRuler?thickness:-1,ruler.orientation==NSHorizontalRuler?thickness:-1);
     }
     if (GTK4NativeIsCustomView(widget)) continue;
+    if ([view isKindOfClass:[GSTabBar class]]) { [self synchronizeTabBar:(GSTabBar *)view widget:widget]; continue; }
     if ([view isKindOfClass:[NSSplitView class]]) {
       NSSplitView *split=(id)view;
       if (![split.subviews isEqual:(id)g_object_get_data(G_OBJECT(widget),"appkit-split-panes")]) continue;
@@ -1907,6 +1990,120 @@ static void gs_split_pane_slot_init(GSSplitPaneSlot *slot) {}
     }
   }
   } @finally { _synchronizing = NO; [self release]; }
+}
+- (void)synchronizeTabBar:(GSTabBar *)bar widget:(GtkWidget *)widget
+{
+  GtkNotebook *notebook=GTK_NOTEBOOK(widget);
+  NSArray *items=bar.items;
+  g_object_set_data(G_OBJECT(widget),"appkit-tab-syncing",GINT_TO_POINTER(1));
+  // Tabs are made again only when items come, go or move; a title or an
+  // edited state changes the existing tab.
+  if(![(NSArray *)g_object_get_data(G_OBJECT(widget),"appkit-tab-items") isEqualToArray:items]) {
+    while(gtk_notebook_get_n_pages(notebook)>0) gtk_notebook_remove_page(notebook,-1);
+    for(GSTabBarItem *item in items) {
+      GtkWidget *page=gtk_box_new(GTK_ORIENTATION_VERTICAL,0);
+      GtkWidget *tab=tabBarLabelNew(self);
+      g_object_set_data(G_OBJECT(tab),"appkit-tab-item",item);
+      g_object_set_data(G_OBJECT(g_object_get_data(G_OBJECT(tab),"appkit-tab-close")),"appkit-tab-item",item);
+      gtk_notebook_append_page(notebook,page,tab);
+      g_object_set(gtk_notebook_get_page(notebook,page),"tab-expand",TRUE,NULL);
+    }
+    g_object_set_data_full(G_OBJECT(widget),"appkit-tab-items",[items copy],releaseObject);
+  }
+  for(NSUInteger i=0;i<items.count;i++) {
+    GSTabBarItem *item=items[i];
+    GtkWidget *page=gtk_notebook_get_nth_page(notebook,(int)i);
+    GtkWidget *tab=gtk_notebook_get_tab_label(notebook,page);
+    GtkWidget *label=g_object_get_data(G_OBJECT(tab),"appkit-tab-label");
+    GtkWidget *image=g_object_get_data(G_OBJECT(tab),"appkit-tab-image");
+    // An edited document's title starts with a dot, as in GNOME's editors.
+    NSString *title=item.isEdited?[@"\u2022 " stringByAppendingString:item.title]:item.title;
+    if(g_strcmp0(gtk_label_get_text(GTK_LABEL(label)),title.UTF8String)) gtk_label_set_text(GTK_LABEL(label),title.UTF8String);
+    gtk_widget_set_tooltip_text(tab,item.toolTip.UTF8String);
+    if(g_object_get_data(G_OBJECT(image),"appkit-image")!=item.image) {
+      GdkTexture *texture=item.image?imageTexture(item.image):NULL;
+      gtk_image_set_from_paintable(GTK_IMAGE(image),texture?GDK_PAINTABLE(texture):NULL);
+      if(texture) g_object_unref(texture);
+      g_object_set_data(G_OBJECT(image),"appkit-image",item.image);
+    }
+    gtk_widget_set_visible(image,item.image!=nil);
+    gtk_widget_set_visible(g_object_get_data(G_OBJECT(tab),"appkit-tab-close"),item.isClosable);
+    gtk_notebook_set_tab_reorderable(notebook,page,bar.allowsReordering);
+  }
+  NSInteger selected=bar.indexOfSelectedItem;
+  if(selected>=0 && gtk_notebook_get_current_page(notebook)!=selected) gtk_notebook_set_current_page(notebook,(int)selected);
+  gtk_widget_set_visible(gtk_notebook_get_action_widget(notebook,GTK_PACK_END),bar.showsAddButton);
+  g_object_set_data(G_OBJECT(widget),"appkit-tab-syncing",NULL);
+}
+// After a user action the bar may differ from the notebook: the delegate
+// may refuse a selection or a close. GTK is inside its own signal here, so
+// the notebook follows the bar once that has returned.
+static gboolean tabBarResynchronize(gpointer bridge)
+{
+  [(GTK4NativeView *)bridge synchronize];
+  [(GTK4NativeView *)bridge release];
+  return G_SOURCE_REMOVE;
+}
+- (void)scheduleTabBarSynchronization
+{
+  if(_invalidated) return;
+  g_idle_add(tabBarResynchronize,[self retain]);
+}
+- (void)tabBar:(GtkWidget *)notebook switchedTo:(guint)index
+{
+  if(_invalidated) return;
+  GSTabBar *bar=g_object_get_data(G_OBJECT(notebook),"appkit-view");
+  if((NSInteger)index!=bar.indexOfSelectedItem) [bar performSelectItemAtIndex:index];
+  [self scheduleTabBarSynchronization];
+}
+- (void)tabBar:(GtkWidget *)notebook reordered:(GtkWidget *)page to:(guint)index
+{
+  if(_invalidated) return;
+  GSTabBar *bar=g_object_get_data(G_OBJECT(notebook),"appkit-view");
+  GSTabBarItem *item=g_object_get_data(G_OBJECT(gtk_notebook_get_tab_label(GTK_NOTEBOOK(notebook),page)),"appkit-tab-item");
+  NSUInteger from=[bar indexOfItem:item];
+  if(from!=NSNotFound && from!=index) [bar performMoveItemAtIndex:from toIndex:index];
+  // The notebook already shows the new order.
+  g_object_set_data_full(G_OBJECT(notebook),"appkit-tab-items",[bar.items copy],releaseObject);
+  [self scheduleTabBarSynchronization];
+}
+- (void)tabBarClose:(GtkWidget *)button
+{
+  if(_invalidated) return;
+  GtkWidget *notebook=gtk_widget_get_ancestor(button,GTK_TYPE_NOTEBOOK);
+  GSTabBar *bar=notebook?g_object_get_data(G_OBJECT(notebook),"appkit-view"):nil;
+  NSUInteger index=[bar indexOfItem:g_object_get_data(G_OBJECT(button),"appkit-tab-item")];
+  if(index!=NSNotFound) [bar performCloseItemAtIndex:index];
+  [self scheduleTabBarSynchronization];
+}
+- (void)tabBarAdd:(GtkWidget *)button
+{
+  if(_invalidated) return;
+  GSTabBar *bar=g_object_get_data(G_OBJECT(g_object_get_data(G_OBJECT(button),"appkit-tab-notebook")),"appkit-view");
+  [bar performAdd];
+  [self scheduleTabBarSynchronization];
+}
+- (void)tabBar:(GtkWidget *)notebook pressed:(GtkGesture *)gesture x:(double)x y:(double)y
+{
+  if(_invalidated) return;
+  guint button=gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(gesture));
+  GSTabBar *bar=g_object_get_data(G_OBJECT(notebook),"appkit-view");
+  NSUInteger index=[bar indexOfItem:tabBarItemAt(notebook,x,y)];
+  if(index==NSNotFound || (button!=GDK_BUTTON_MIDDLE && button!=GDK_BUTTON_SECONDARY)) return;
+  gtk_gesture_set_state(gesture,GTK_EVENT_SEQUENCE_CLAIMED);
+  if(button==GDK_BUTTON_MIDDLE) [bar performCloseItemAtIndex:index];
+  else {
+    NSMenu *menu=[bar menuForItemAtIndex:index];
+    if(menu) [self showTabBarMenu:menu inNotebook:notebook x:x y:y];
+  }
+  [self scheduleTabBarSynchronization];
+}
+- (void)showTabBarMenu:(NSMenu *)menu inNotebook:(GtkWidget *)notebook x:(double)x y:(double)y
+{
+  GSTabBar *bar=g_object_get_data(G_OBJECT(notebook),"appkit-view");
+  NSRect rect=[bar convertRect:NSMakeRect(x/_scale,y/_scale,1,1) toView:nil];
+  if(!GTK4ShowNativeMenu(menu,[bar.window convertRectToScreen:rect],bar.window))
+    [NSMenu popUpContextMenu:menu withEvent:[NSApp currentEvent] forView:bar];
 }
 - (void)tabChanged:(GtkWidget *)stack
 {
