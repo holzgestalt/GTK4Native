@@ -255,7 +255,9 @@ static BOOL containerView(NSView *view)
 {
   if ([view respondsToSelector:@selector(gtk4NativeWidget)]) return NO;
   if (compatibilityView(view,@"GSWhiteView")) return YES;
-  return [view class] == [NSView class] || [view class] == [NSTableCellView class] ||
+  // AppKit's visual effect view draws nothing itself.
+  return [view class] == [NSView class] || [view class] == [NSTableCellView class]
+    || [view class] == [NSVisualEffectView class] ||
     (GTK4NativeCanWrapView(view) && ![view isKindOfClass:[NSControl class]]
       && class_getMethodImplementation([view class], @selector(drawRect:)) == class_getMethodImplementation([NSView class], @selector(drawRect:))
       && class_getMethodImplementation([view class], @selector(mouseDown:)) == class_getMethodImplementation([NSView class], @selector(mouseDown:)));
@@ -708,6 +710,43 @@ static NSArray *structure(NSView *view)
   return @[];
 }
 
+/* NSSplitView sizes its panes itself, within its own and its delegate's
+   limits; it never asks a pane's content for a minimum. The slot reports
+   those limits (its size request) and gives the content whatever the divider
+   leaves. GTK 4.18's shared constraint solver can also report a container's
+   current size as its minimum once its objective is corrupted (removing a
+   soft constraint adds its error terms to the objective again instead of
+   subtracting them), which would lock the divider where it is. */
+typedef struct { GtkWidget parent; } GSSplitPaneSlot;
+typedef struct { GtkWidgetClass parent; } GSSplitPaneSlotClass;
+G_DEFINE_TYPE(GSSplitPaneSlot, gs_split_pane_slot, GTK_TYPE_WIDGET)
+static void slotDispose(GObject *object)
+{
+  GtkWidget *child;
+  while ((child=gtk_widget_get_first_child(GTK_WIDGET(object)))) gtk_widget_unparent(child);
+  G_OBJECT_CLASS(gs_split_pane_slot_parent_class)->dispose(object);
+}
+static void slotMeasure(GtkWidget *widget,GtkOrientation orientation,int forSize,
+  int *minimum,int *natural,int *minimumBaseline,int *naturalBaseline)
+{
+  *minimum=0; *natural=0;
+  GtkWidget *child=gtk_widget_get_first_child(widget);
+  if (child && gtk_widget_should_layout(child))
+    gtk_widget_measure(child,orientation,forSize,NULL,natural,NULL,NULL);
+}
+static void slotAllocate(GtkWidget *widget,int width,int height,int baseline)
+{
+  GtkWidget *child=gtk_widget_get_first_child(widget);
+  if (child && gtk_widget_should_layout(child)) gtk_widget_allocate(child,width,height,baseline,NULL);
+}
+static void gs_split_pane_slot_class_init(GSSplitPaneSlotClass *cls)
+{
+  G_OBJECT_CLASS(cls)->dispose=slotDispose;
+  GTK_WIDGET_CLASS(cls)->measure=slotMeasure;
+  GTK_WIDGET_CLASS(cls)->size_allocate=slotAllocate;
+}
+static void gs_split_pane_slot_init(GSSplitPaneSlot *slot) {}
+
 // A stable GTK slot separates a split pane's content lifetime from its
 // siblings. Replacing content only tears down that pane's adapter.
 @interface GTK4NativePane : NSObject
@@ -838,10 +877,10 @@ static NSArray *structure(NSView *view)
   pane->signature=[GTK4NativeStructureForView(view) copy];
   pane->bridge=[[GTK4NativeView alloc] initWithView:view scale:_scale];
   if(!pane->bridge) { [pane release]; return NULL; }
-  pane->slot=gtk_box_new(GTK_ORIENTATION_VERTICAL,0); g_object_ref_sink(pane->slot);
+  pane->slot=g_object_new(gs_split_pane_slot_get_type(),NULL); g_object_ref_sink(pane->slot);
   gtk_widget_set_hexpand(pane->bridge.widget,TRUE);
   gtk_widget_set_vexpand(pane->bridge.widget,TRUE);
-  gtk_box_append(GTK_BOX(pane->slot),pane->bridge.widget);
+  gtk_widget_set_parent(pane->bridge.widget,pane->slot);
   [_widgets setObject:[NSValue valueWithPointer:pane->slot] forKey:view];
   [_paneScenes setObject:pane forKey:view];
   [pane release];
@@ -857,13 +896,13 @@ static NSArray *structure(NSView *view)
     if(![pane->signature isEqual:next]) {
       [pane->bridge invalidate];
       if(pane->bridge && gtk_widget_get_parent(pane->bridge.widget)==pane->slot)
-        gtk_box_remove(GTK_BOX(pane->slot),pane->bridge.widget);
+        gtk_widget_unparent(pane->bridge.widget);
       [pane->bridge release];
       pane->bridge=[[GTK4NativeView alloc] initWithView:view scale:_scale];
       if(pane->bridge) {
         gtk_widget_set_hexpand(pane->bridge.widget,TRUE);
         gtk_widget_set_vexpand(pane->bridge.widget,TRUE);
-        gtk_box_append(GTK_BOX(pane->slot),pane->bridge.widget);
+        gtk_widget_set_parent(pane->bridge.widget,pane->slot);
       }
       ASSIGNCOPY(pane->signature,next);
     }

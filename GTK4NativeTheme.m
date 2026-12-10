@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <GNUstepGUI/GSNativeView.h>
 #import <GNUstepGUI/GSClassicTheme.h>
 #import <GNUstepGUI/GSDisplayServer.h>
 #import "GTK4Renderer.h"
@@ -474,8 +475,9 @@ static void setNativeColors(NSColorList *list, GtkWidget *widget)
 }
 - (BOOL)drawSplitViewDividerInRect:(NSRect)rect inView:(NSSplitView *)view
 {
-  // GtkPaned owns separator painting and input; never draw it into AppKit.
-  return _available;
+  // A GtkPaned owns the separator of a split it hosts. AppKit draws the
+  // divider of any other split, or it would be invisible.
+  return _available && GSNativeViewPeerForView(view)!=nil;
 }
 
 - (BOOL)prepareScroller:(NSScroller *)scroller geometry:(GTK4ScrollbarGeometry *)geometry
