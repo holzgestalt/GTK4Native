@@ -1,27 +1,5 @@
 #import "FontToolsPlatform.h"
 
-@implementation NSString (GTK4FontToolsEncoding)
-- (BOOL)getBytes:(void *)buffer maxLength:(NSUInteger)maxLength usedLength:(NSUInteger *)usedLength encoding:(NSStringEncoding)encoding options:(NSUInteger)options range:(NSRange)range remainingRange:(NSRange *)remainingRange
-{
-    NSRange consumed = range;
-    NSData *data = [[self substringWithRange:consumed] dataUsingEncoding:encoding allowLossyConversion:(options & 1) != 0];
-    while (consumed.length && data.length > maxLength) {
-        NSRange last = [self rangeOfComposedCharacterSequenceAtIndex:NSMaxRange(consumed) - 1];
-        consumed.length = last.location - range.location;
-        data = [[self substringWithRange:consumed] dataUsingEncoding:encoding allowLossyConversion:(options & 1) != 0];
-    }
-    if (!data) {
-        if (usedLength) *usedLength = 0;
-        if (remainingRange) *remainingRange = range;
-        return NO;
-    }
-    if (buffer) memcpy(buffer, data.bytes, data.length);
-    if (usedLength) *usedLength = data.length;
-    if (remainingRange) *remainingRange = NSMakeRange(NSMaxRange(consumed), NSMaxRange(range) - NSMaxRange(consumed));
-    return consumed.length > 0 || range.length == 0;
-}
-@end
-
 #import "WebKit/WebKit.h"
 #import "../GTK4NativeView.h"
 @interface WKWebView () <GTK4NativeCustomView>

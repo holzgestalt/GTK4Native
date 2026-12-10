@@ -19,7 +19,8 @@ def compiler_flags():
 
 
 def link_flags():
-    return ['-lz', '-ldispatch']
+    # FontToolsPlatform.h takes CoreFoundation from gnustep-corebase.
+    return ['-lz', '-ldispatch', '-lgnustep-corebase']
 
 
 def build_inputs():
