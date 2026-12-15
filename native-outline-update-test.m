@@ -31,7 +31,13 @@ static NSTableCellView *cell(void)
   [label bind:NSValueBinding toObject:view withKeyPath:@"objectValue" options:nil];
   return view;
 }
-@interface OutlineData : NSObject { @public NSUInteger templates; }
+@interface OutlineData : NSObject {
+@public
+  NSUInteger templates;
+  NSDragOperation dropOperation;
+  id dropItem;
+  NSInteger dropChildIndex;
+}
 @end
 @implementation OutlineData
 - (NSArray *)children:(id)item
@@ -46,7 +52,24 @@ static NSTableCellView *cell(void)
 - (BOOL)outlineView:(NSOutlineView *)view isItemExpandable:(id)item { return [self children:item].count>0; }
 - (NSView *)outlineView:(NSOutlineView *)view viewForTableColumn:(NSTableColumn *)column item:(id)item
 { templates++; return cell(); }
+- (NSDragOperation)outlineView:(NSOutlineView *)view validateDrop:(id<NSDraggingInfo>)sender
+                 proposedItem:(id)item proposedChildIndex:(NSInteger)index
+{
+  [view setDropItem:dropItem dropChildIndex:dropChildIndex];
+  return dropOperation;
+}
 @end
+
+@interface DropPosition : NSObject
+{
+@public
+  NSPoint point;
+}
+@end
+@implementation DropPosition
+- (NSPoint)draggingLocation { return point; }
+@end
+
 static void pump(double seconds)
 {
   NSDate *end=[NSDate dateWithTimeIntervalSinceNow:seconds];
@@ -65,6 +88,73 @@ static GtkWidget *labelFor(GtkWidget *widget,const char *title)
     GtkWidget *found=labelFor(child,title); if(found) return found;
   }
   return NULL;
+}
+static GtkWidget *rowForLabel(GtkWidget *label)
+{
+  for (GtkWidget *row = label; row; row = gtk_widget_get_parent(row))
+    if (strcmp(gtk_widget_get_css_name(row), "row") == 0) return row;
+  return NULL;
+}
+static void checkDropFeedback(NSOutlineView *outline, GTK4NativeTable *peer, OutlineData *data)
+{
+  GtkWidget *first = rowForLabel(labelFor(peer->_list, "Before"));
+  GtkWidget *folder = rowForLabel(labelFor(peer->_list, "Folder"));
+  GtkWidget *last = rowForLabel(labelFor(peer->_list, "After C"));
+  NSCAssert(first && folder && last, @"native rows are available for drop feedback");
+  DropPosition *position = [[[DropPosition alloc] init] autorelease];
+  position->point = [outline convertPoint:NSMakePoint(40, 12) toView:nil];
+  id<NSDraggingInfo> drag = (id)position;
+
+  data->dropOperation = NSDragOperationCopy;
+  data->dropItem = @"Folder";
+  data->dropChildIndex = NSOutlineViewDropOnItemIndex;
+  [outline draggingEntered:drag];
+  [outline draggingUpdated:drag];
+  NSCAssert(gtk_widget_get_state_flags(folder) & GTK_STATE_FLAG_DROP_ACTIVE,
+    @"the validated row gets GTK's drop-target state");
+  NSCAssert(!(gtk_widget_get_state_flags(first) & GTK_STATE_FLAG_DROP_ACTIVE),
+    @"validation retargets feedback away from the hovered row");
+
+  data->dropItem = nil;
+  data->dropChildIndex = [outline numberOfRows];
+  position->point = [outline convertPoint:NSMakePoint(40, 36) toView:nil];
+  [outline draggingUpdated:drag];
+  NSCAssert(gtk_widget_has_css_class(last, "gnustep-drop-after"),
+    @"insertion after the last row marks the bottom edge");
+  NSCAssert(!(gtk_widget_get_state_flags(folder) & GTK_STATE_FLAG_DROP_ACTIVE),
+    @"the previous native drop target is clear");
+  [outline prepareForDragOperation:drag];
+  NSCAssert(!gtk_widget_has_css_class(last, "gnustep-drop-after"),
+    @"prepare clears the native insertion marker");
+
+  data->dropChildIndex = 0;
+  [outline draggingEntered:drag];
+  [outline draggingUpdated:drag];
+  NSCAssert(gtk_widget_has_css_class(first, "gnustep-drop-before"),
+    @"insertion before the first row marks the top edge");
+  data->dropOperation = NSDragOperationNone;
+  position->point = [outline convertPoint:NSMakePoint(40, 60) toView:nil];
+  [outline draggingUpdated:drag];
+  NSCAssert(!gtk_widget_has_css_class(first, "gnustep-drop-before"),
+    @"rejecting the proposed drop removes the marker");
+
+  data->dropOperation = NSDragOperationCopy;
+  data->dropChildIndex = NSOutlineViewDropOnItemIndex;
+  [outline draggingEntered:drag];
+  [outline draggingUpdated:drag];
+  NSCAssert(gtk_widget_get_state_flags(peer->_scroller) & GTK_STATE_FLAG_DROP_ACTIVE,
+    @"a drop onto the outline itself marks the native scroller");
+  outline.draggingDestinationFeedbackStyle = NSTableViewDraggingDestinationFeedbackStyleNone;
+  [outline draggingUpdated:drag];
+  NSCAssert(!(gtk_widget_get_state_flags(peer->_scroller) & GTK_STATE_FLAG_DROP_ACTIVE),
+    @"switching feedback off clears the marker immediately");
+  outline.draggingDestinationFeedbackStyle = NSTableViewDraggingDestinationFeedbackStyleRegular;
+  [outline draggingUpdated:drag];
+  NSCAssert(gtk_widget_get_state_flags(peer->_scroller) & GTK_STATE_FLAG_DROP_ACTIVE,
+    @"enabling feedback restores the native marker");
+  [outline draggingExited:drag];
+  NSCAssert(!(gtk_widget_get_state_flags(peer->_scroller) & GTK_STATE_FLAG_DROP_ACTIVE),
+    @"drag exit clears the native marker");
 }
 static GtkWidget *disclosure(GtkWidget *label)
 {
@@ -117,6 +207,7 @@ int main(void)
     NSCAssert(peer && peer->_embedded,@"outline has a native embedded model");
     GtkWidget *before=labelFor(peer->_list,"Before"),*after=labelFor(peer->_list,"After A");
     NSCAssert(before && after,@"surrounding native rows are populated");
+    checkDropFeedback(outline, peer, data);
 	NSCAssert(gtk_widget_has_css_class(peer->_list,"gnustep-compact-list"),@"centered rows keep compact sizing");
 	GtkWidget *rowContent=gtk_widget_get_parent(before);
 	GtkWidget *icon=gtk_widget_get_first_child(rowContent);

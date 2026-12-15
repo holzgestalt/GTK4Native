@@ -23,6 +23,8 @@
   NSUInteger _generation;
   NSArray *_outlineItems;
   BOOL _outlineDisclosureChanged;
+  GSNativeTableDropFeedback _dropFeedback;
+  NSInteger _dropFeedbackRow;
 }
 + (id)attachedPeerForTable:(NSTableView *)table;
 + (id)attachedPeerForTable:(NSTableView *)table inWindow:(NSWindow *)window;

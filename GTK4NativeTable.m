@@ -44,6 +44,66 @@
 - (void)dealloc { [_column release]; [super dealloc]; }
 @end
 static void releaseRow(gpointer data) { [(id)data release]; }
+
+static void setNativeDropTarget(GtkWidget *widget, BOOL active)
+{
+  BOOL highlighted = gtk_widget_has_css_class(widget, "gnustep-drop-target");
+  if (active == highlighted) return;
+  if (active) {
+    gtk_widget_add_css_class(widget, "gnustep-drop-target");
+    gtk_widget_set_state_flags(widget, GTK_STATE_FLAG_DROP_ACTIVE, FALSE);
+  } else {
+    gtk_widget_remove_css_class(widget, "gnustep-drop-target");
+    gtk_widget_unset_state_flags(widget, GTK_STATE_FLAG_DROP_ACTIVE);
+  }
+}
+
+static void updateRowDropFeedback(GTK4NativeTable *peer, GTK4NativeRow *row)
+{
+  GtkWidget *widget = row->_box;
+  while (widget && widget != peer->_list
+         && g_strcmp0(gtk_widget_get_css_name(widget), "row") != 0)
+    widget = gtk_widget_get_parent(widget);
+  if (!widget || widget == peer->_list) return;
+
+  NSInteger position = row->_bound ? (NSInteger)gtk_list_item_get_position(row->_item) : -1;
+  NSInteger count = g_list_model_get_n_items(G_LIST_MODEL(peer->_model));
+  BOOL on = position >= 0 && position == peer->_dropFeedbackRow
+    && peer->_dropFeedback == GSNativeTableDropFeedbackOnRow;
+  BOOL before = NO, after = NO;
+  if (position >= 0 && peer->_dropFeedback == GSNativeTableDropFeedbackBeforeRow) {
+    before = position == peer->_dropFeedbackRow;
+    after = peer->_dropFeedbackRow == count && position == count - 1;
+  }
+  setNativeDropTarget(widget, on);
+  if (before) gtk_widget_add_css_class(widget, "gnustep-drop-before");
+  else gtk_widget_remove_css_class(widget, "gnustep-drop-before");
+  if (after) gtk_widget_add_css_class(widget, "gnustep-drop-after");
+  else gtk_widget_remove_css_class(widget, "gnustep-drop-after");
+}
+
+static void updateTableDropFeedback(GTK4NativeTable *peer)
+{
+  BOOL onTable = peer->_dropFeedback == GSNativeTableDropFeedbackOnTable
+    || (peer->_dropFeedback == GSNativeTableDropFeedbackBeforeRow
+        && g_list_model_get_n_items(G_LIST_MODEL(peer->_model)) == 0);
+  setNativeDropTarget(peer->_scroller, onTable);
+  for (GTK4NativeRow *row in [peer->_rows allObjects])
+    if (row->_bound) updateRowDropFeedback(peer, row);
+}
+
+static void installDropIndicatorStyle(GdkDisplay *display)
+{
+  if (!display || g_object_get_data(G_OBJECT(display), "gnustep-table-drop-style")) return;
+  GtkCssProvider *provider = gtk_css_provider_new();
+  gtk_css_provider_load_from_string(provider,
+    "row.gnustep-drop-before { box-shadow: inset 0 2px @theme_selected_bg_color; }"
+    "row.gnustep-drop-after { box-shadow: inset 0 -2px @theme_selected_bg_color; }");
+  gtk_style_context_add_provider_for_display(display, GTK_STYLE_PROVIDER(provider),
+    GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+  g_object_set_data_full(G_OBJECT(display), "gnustep-table-drop-style", provider, g_object_unref);
+}
+
 static int nativeRowHeight(GTK4NativeTable *peer, NSInteger row)
 {
   CGFloat height = [peer->_table _rowHeightForRow:row] * peer->_scale;
@@ -207,6 +267,8 @@ static void bindRow(GtkSignalListItemFactory *factory, GtkListItem *item, gpoint
   guint position = gtk_list_item_get_position(item);
   gtk_widget_set_size_request(row->_box,-1, position < [peer->_table numberOfRows]
     ? nativeRowHeight(peer,position) : 1);
+  if (peer->_dropFeedback != GSNativeTableDropFeedbackNone)
+    updateRowDropFeedback(peer, row);
 }
 static void bindColumn(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer data)
 { bindRow(factory,item,((GTK4NativeColumn *)data)->_peer); }
@@ -214,6 +276,7 @@ static void unbindRow(GtkSignalListItemFactory *factory, GtkListItem *item, gpoi
 {
   GTK4NativeRow *row = g_object_get_data(G_OBJECT(item),"appkit-row");
   row->_bound = NO;
+  if (row->_peer) updateRowDropFeedback(row->_peer, row);
 }
 static void teardownRow(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer data)
 {
@@ -368,6 +431,7 @@ static BOOL sceneContainsTable(NSView *view, NSTableView *table)
   g_object_ref_sink(peer->_scroller);
   gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(peer->_scroller), columnView ? GTK_POLICY_AUTOMATIC : GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(peer->_scroller), peer->_list);
+  installDropIndicatorStyle(gtk_widget_get_display(peer->_list));
   peer->_clip = GTK4NativeClipNew(peer->_scroller);
   g_object_ref_sink(peer->_clip);
   gtk_fixed_put(GTK_FIXED(host->_nativeContent), peer->_clip, 0, 0);
@@ -433,6 +497,7 @@ static BOOL sceneContainsTable(NSView *view, NSTableView *table)
   if(outline && !disclosure) for(GTK4NativeRow *row in [_rows allObjects]) if(row->_bound) row->_pending=YES;
   _synchronizing = synchronizing;
   [self selectionChanged:nil];
+  if (_dropFeedback != GSNativeTableDropFeedbackNone) updateTableDropFeedback(self);
 }
 - (void)disclosureChanged:(NSNotification *)notification
 {
@@ -569,6 +634,20 @@ static BOOL sceneContainsTable(NSView *view, NSTableView *table)
     else gtk_list_view_scroll_to(GTK_LIST_VIEW(_list), row, GTK_LIST_SCROLL_FOCUS, NULL);
   }
 }
+- (BOOL)setDropFeedback:(GSNativeTableDropFeedback)feedback atRow:(NSInteger)row
+{
+  if (!_table || !_list) return NO;
+  if (_failed && feedback != GSNativeTableDropFeedbackNone) {
+    [self setDropFeedback:GSNativeTableDropFeedbackNone atRow:-1];
+    return NO;
+  }
+  if (_dropFeedback == feedback && _dropFeedbackRow == row) return YES;
+
+  _dropFeedback = feedback;
+  _dropFeedbackRow = row;
+  updateTableDropFeedback(self);
+  return YES;
+}
 - (GtkWidget *)widget { return _scroller; }
 - (GtkWidget *)embed
 {
@@ -592,6 +671,7 @@ static BOOL sceneContainsTable(NSView *view, NSTableView *table)
 - (NSRect)hostRect { return _hostRect; }
 - (void)invalidate
 {
+  [self setDropFeedback:GSNativeTableDropFeedbackNone atRow:-1];
   [[NSNotificationCenter defaultCenter] removeObserver:self];
   if (_host) [_host->_nativeTables removeObject:self];
   _host = nil; _hostRect = NSZeroRect;
