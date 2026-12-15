@@ -1,6 +1,7 @@
 #pragma once
 #import <AppKit/AppKit.h>
-// The Linux SDK has no Apple WebKit. Offer an explicit system-browser link.
+// The GTK4Native SDK supplies the loading API used by embedded web views.
 @interface WKWebView : NSView
+- (void)loadHTMLString:(NSString *)string baseURL:(NSURL *)baseURL;
 - (void)loadRequest:(NSURLRequest *)request;
 @end
