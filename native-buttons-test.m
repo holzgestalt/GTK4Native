@@ -183,6 +183,12 @@ int main(void)
   NSLog(@"Native types: push=%s check=%s matrix=%s switch=%s segments=%s", nativePush ? G_OBJECT_TYPE_NAME(nativePush) : "nil", nativeCheck ? G_OBJECT_TYPE_NAME(nativeCheck) : "nil", nativeMatrix ? G_OBJECT_TYPE_NAME(nativeMatrix) : "nil", nativeSwitch ? G_OBJECT_TYPE_NAME(nativeSwitch) : "nil", nativeSegments ? G_OBJECT_TYPE_NAME(nativeSegments) : "nil");
   CHECK(GTK_IS_BUTTON(nativePush) && GTK_IS_CHECK_BUTTON(nativeCheck) && GTK_IS_GRID(nativeMatrix)
     && GTK_IS_SWITCH(nativeSwitch) && GTK_IS_BOX(nativeSegments),@"all page control families have real GTK widgets");
+  push.borderShape = NSControlBorderShapeCircle; pump(.12);
+  CHECK([peers widgetForView:push] == nativePush && gtk_widget_has_css_class(nativePush,"circular"),
+    @"the circle border shape updates the existing native button");
+  push.borderShape = NSControlBorderShapeAutomatic; pump(.12);
+  CHECK(!gtk_widget_has_css_class(nativePush,"circular")
+    && gtk_widget_has_css_class(nativePush,"gnustep-compact-input"),@"automatic restores the standard GTK button style");
   CHECK(gtk_check_button_get_inconsistent(GTK_CHECK_BUTTON(nativeCheck)),@"mixed state native indicator");
   CHECK(GTK_IS_BOX(gtk_button_get_child(GTK_BUTTON([peers widgetForView:image]))),@"native image and label child widgets");
   for(NSUInteger i=0;i<templateButtons.count;i++) {

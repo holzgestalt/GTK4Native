@@ -2,6 +2,20 @@
 #include <gtk/gtk.h>
 #import <GNUstepGUI/GSNativeView.h>
 
+/* Use the active GTK theme's own button shape classes. */
+static inline void GTK4NativeApplyButtonBorderShape(GtkWidget *widget,
+    NSBezelStyle bezel, NSControlBorderShape shape)
+{
+  BOOL circular = shape == NSControlBorderShapeCircle
+    || (shape == NSControlBorderShapeAutomatic
+        && (bezel == NSCircularBezelStyle || bezel == NSHelpButtonBezelStyle
+            || bezel == NSRoundedDisclosureBezelStyle));
+  if (circular) gtk_widget_add_css_class(widget, "circular");
+  else gtk_widget_remove_css_class(widget, "circular");
+  if (shape == NSControlBorderShapeCapsule) gtk_widget_add_css_class(widget, "pill");
+  else gtk_widget_remove_css_class(widget, "pill");
+}
+
 /* Platform-specific custom views may supply a new, unparented GTK widget.
    Their ordinary Objective-C view remains the model/action sender. */
 @protocol GTK4NativeCustomView

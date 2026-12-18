@@ -574,7 +574,7 @@ static void entryFont(GtkWidget *entry,NSFont *font,CGFloat scale,GtkWidget *com
   }
   if(description) pango_font_description_free(description);
 }
-static void compactControl(GtkWidget *widget, CGFloat scale, int height)
+static void applyCompactControlStyle(GtkWidget *widget)
 {
   GdkDisplay *display = gtk_widget_get_display(widget);
   if (!g_object_get_data(G_OBJECT(display), "appkit-compact-input-style")) {
@@ -596,6 +596,10 @@ static void compactControl(GtkWidget *widget, CGFloat scale, int height)
     g_object_set_data_full(G_OBJECT(display), "appkit-compact-input-style", provider, g_object_unref);
   }
   gtk_widget_add_css_class(widget, "gnustep-compact-input");
+}
+static void compactControl(GtkWidget *widget, CGFloat scale, int height)
+{
+  applyCompactControlStyle(widget);
   // Keep the native control compact even in a taller slot. GTK can still grow
   // it when needed to fit larger text or a theme with thicker borders.
   gtk_widget_set_size_request(widget, -1, lround(height * scale));
@@ -621,9 +625,9 @@ static void switchChanged(GObject *widget, GParamSpec *spec, gpointer bridge)
 }
 // Use ordinary GTK child widgets and symbolic icons; CSS belongs to GTK's theme.
 static void buttonContent(GtkWidget *widget, NSString *title, NSImage *image,
-  NSCellImagePosition position, NSBezelStyle bezel, BOOL bordered, CGFloat scale)
+  NSCellImagePosition position, NSBezelStyle bezel, NSControlBorderShape shape, BOOL bordered, CGFloat scale)
 {
-  NSArray *signature = @[title ?: @"", image ?: (id)[NSNull null], @(position), @(bezel), @(bordered), @(image.isTemplate), @(scale)];
+  NSArray *signature = @[title ?: @"", image ?: (id)[NSNull null], @(position), @(bezel), @(shape), @(bordered), @(image.isTemplate), @(scale)];
   if ([signature isEqual:(id)g_object_get_data(G_OBJECT(widget), "appkit-content")]) return;
   g_object_set_data_full(G_OBJECT(widget), "appkit-content", [signature copy], releaseObject);
   GtkWidget *picture = NULL;
@@ -669,9 +673,9 @@ static void buttonContent(GtkWidget *widget, NSString *title, NSImage *image,
     } else child = picture ?: label;
     gtk_button_set_child(GTK_BUTTON(widget), child);
   }
-  if (bezel == NSCircularBezelStyle || bezel == NSHelpButtonBezelStyle || bezel == NSRoundedDisclosureBezelStyle)
-    gtk_widget_add_css_class(widget, "circular");
-  else gtk_widget_remove_css_class(widget, "circular");
+  GTK4NativeApplyButtonBorderShape(widget, bezel, shape);
+  if (gtk_widget_has_css_class(widget, "circular"))
+    gtk_widget_remove_css_class(widget, "gnustep-compact-input");
   gtk_button_set_has_frame(GTK_BUTTON(widget),bordered && bezel!=NSShadowlessSquareBezelStyle
     && bezel!=NSRecessedBezelStyle && bezel!=NSDisclosureBezelStyle);
 }
@@ -688,7 +692,7 @@ static void pathContent(GtkWidget *widget,NSPathControl *path,gpointer bridge,CG
     for(NSPathComponentCell *cell in path.pathComponentCells) {
       if(index++) gtk_box_append(GTK_BOX(widget),gtk_image_new_from_icon_name("pan-end-symbolic"));
       GtkWidget *button=gtk_button_new(); gtk_widget_add_css_class(button,"flat");
-      buttonContent(button,cell.title?:@"",cell.image,NSImageLeft,NSRoundRectBezelStyle,NO,scale);
+      buttonContent(button,cell.title?:@"",cell.image,NSImageLeft,NSRoundRectBezelStyle,NSControlBorderShapeAutomatic,NO,scale);
       gtk_widget_set_focusable(button,FALSE);
       g_object_set_data(G_OBJECT(button),"appkit-path",path);
       g_object_set_data_full(G_OBJECT(button),"appkit-path-cell",[cell retain],releaseObject);
@@ -1383,7 +1387,7 @@ static void gs_split_pane_slot_init(GSSplitPaneSlot *slot) {}
     NSButton *button=(id)view;
     if(GTK_IS_CHECK_BUTTON(widget)) gtk_check_button_set_label(GTK_CHECK_BUTTON(widget),button.title.UTF8String);
     else {
-      buttonContent(widget,button.title,button.image,button.imagePosition,button.bezelStyle,button.isBordered,_scale);
+      buttonContent(widget,button.title,button.image,button.imagePosition,button.bezelStyle,button.borderShape,button.isBordered,_scale);
       if (!gtk_widget_has_css_class(widget,"circular")) compactControl(widget,_scale,28);
     }
     g_signal_connect(widget, GTK_IS_CHECK_BUTTON(widget) ? "toggled" : "clicked", G_CALLBACK(activated), self);
@@ -1875,7 +1879,7 @@ static void gs_split_pane_slot_init(GSSplitPaneSlot *slot) {}
             if(popupItemHidden(item)) continue;
             if(item.isSeparatorItem) { gtk_box_append(GTK_BOX(menu),gtk_separator_new(GTK_ORIENTATION_HORIZONTAL)); continue; }
             GtkWidget *button=gtk_button_new(); gtk_widget_add_css_class(button,"flat");
-            buttonContent(button,item.title,item.image,NSImageLeft,NSRoundRectBezelStyle,NO,_scale);
+            buttonContent(button,item.title,item.image,NSImageLeft,NSRoundRectBezelStyle,NSControlBorderShapeAutomatic,NO,_scale);
             gtk_widget_set_sensitive(button,item.isEnabled);
             g_object_set_data(G_OBJECT(button),"appkit-view",view);
             g_object_set_data(G_OBJECT(button),"appkit-popup-index",GUINT_TO_POINTER(i+1));
@@ -1911,7 +1915,7 @@ static void gs_split_pane_slot_init(GSSplitPaneSlot *slot) {}
         gtk_widget_set_sensitive(segment, [segments isEnabled] && [segments isEnabledForSegment:i]);
         NSString *tip = [(NSSegmentedCell *)segments.cell toolTipForSegment:i];
         gtk_widget_set_tooltip_text(segment, [tip UTF8String]);
-        buttonContent(segment, [segments labelForSegment:i], [segments imageForSegment:i], NSImageLeft, NSRoundedBezelStyle, YES, _scale);
+        buttonContent(segment, [segments labelForSegment:i], [segments imageForSegment:i], NSImageLeft, NSRoundedBezelStyle, NSControlBorderShapeAutomatic, YES, _scale);
         CGFloat width = [segments widthForSegment:i];
         gtk_widget_set_size_request(segment, width > 0 ? lround(width*_scale) : -1, -1);
         if (GTK_IS_TOGGLE_BUTTON(segment)) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(segment), [segments isSelectedForSegment:i]);
@@ -1939,7 +1943,8 @@ static void gs_split_pane_slot_init(GSSplitPaneSlot *slot) {}
           if ([button alternateImage]) image = [button alternateImage];
           if ([[button alternateTitle] length]) title = [button alternateTitle];
         }
-        buttonContent(widget, title, image, [button imagePosition], [button bezelStyle], [button isBordered], _scale);
+        buttonContent(widget, title, image, [button imagePosition], [button bezelStyle], [button borderShape], [button isBordered], _scale);
+        if (!gtk_widget_has_css_class(widget, "circular")) applyCompactControlStyle(widget);
         BOOL isDefault = [[button keyEquivalent] isEqual:@"\r"];
         if (isDefault) gtk_widget_add_css_class(widget, "suggested-action");
         else gtk_widget_remove_css_class(widget, "suggested-action");
