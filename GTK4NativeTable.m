@@ -1,6 +1,7 @@
 #import "GTK4NativeTable.h"
 #import "GTK4NativeClip.h"
 #import "GTK4NativeWindow.h"
+#include <string.h>
 
 @interface NSTableView (GTK4NativeTablePrivate)
 - (id)_prototypeCellViewFromTableColumn:(NSTableColumn *)column;
@@ -475,26 +476,43 @@ static BOOL sceneContainsTable(NSView *view, NSTableView *table)
 {
   if (!_model || !_table) return;
   BOOL outline=[_table isKindOfClass:NSOutlineView.class];
-  BOOL disclosure=outline && _outlineDisclosureChanged;
-  if(!disclosure) _generation++;
+  BOOL itemUpdate = outline && _outlineItemUpdatePending;
+  BOOL structureChanged = outline && (_outlineDisclosureChanged || itemUpdate);
+  _outlineItemUpdatePending = NO;
+  if(!structureChanged) _generation++;
   BOOL synchronizing=_synchronizing;
   _synchronizing = YES;
   guint count = [_table numberOfRows];
   guint oldCount=g_list_model_get_n_items(G_LIST_MODEL(_model)),prefix=0,suffix=0;
+  NSMutableArray *next = nil;
   if(outline) {
-    NSMutableArray *next=[NSMutableArray arrayWithCapacity:count];
+    next=[NSMutableArray arrayWithCapacity:count];
     for(guint i=0;i<count;i++) [next addObject:[(NSOutlineView *)_table itemAtRow:i]];
     while(prefix<MIN(oldCount,count) && _outlineItems[prefix]==next[prefix]) prefix++;
     while(suffix<MIN(oldCount,count)-prefix && _outlineItems[oldCount-1-suffix]==next[count-1-suffix]) suffix++;
-    ASSIGNCOPY(_outlineItems,next);
   }
   guint added=count-prefix-suffix,removed=oldCount-prefix-suffix;
+  GHashTable *existing = NULL;
+  if (itemUpdate && added && removed) {
+    /* A batch can remove and reinsert the same outline item. Keep its
+       native model object even when it moves within the changed range. */
+    existing = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_object_unref);
+    for (guint i = prefix; i < prefix + removed; i++) {
+      gpointer previous = g_list_model_get_item(G_LIST_MODEL(_model), i);
+      g_hash_table_insert(existing, _outlineItems[i], previous);
+    }
+  }
   gpointer *items=g_new(gpointer,MAX(added,1));
-  for(guint i=0;i<added;i++) items[i]=g_object_new(G_TYPE_OBJECT,NULL);
+  for(guint i=0;i<added;i++) {
+    gpointer previous = existing ? g_hash_table_lookup(existing, next[prefix+i]) : NULL;
+    items[i] = previous ? g_object_ref(previous) : g_object_new(G_TYPE_OBJECT,NULL);
+  }
+  if (outline) ASSIGNCOPY(_outlineItems,next);
   if(added || removed) g_list_store_splice(_model,prefix,removed,items,added);
   for(guint i=0;i<added;i++) g_object_unref(items[i]);
   g_free(items);
-  if(outline && !disclosure) for(GTK4NativeRow *row in [_rows allObjects]) if(row->_bound) row->_pending=YES;
+  if (existing) g_hash_table_unref(existing);
+  if(outline && !structureChanged) for(GTK4NativeRow *row in [_rows allObjects]) if(row->_bound) row->_pending=YES;
   _synchronizing = synchronizing;
   [self selectionChanged:nil];
   if (_dropFeedback != GSNativeTableDropFeedbackNone) updateTableDropFeedback(self);
@@ -504,6 +522,51 @@ static BOOL sceneContainsTable(NSView *view, NSTableView *table)
   // Recursive expansion can issue several reloads before the host updates.
   // They all describe disclosure changes, not requests to recreate row views.
   _outlineDisclosureChanged=YES;
+}
+- (void)outlineItemsWillChangeAtIndexes:(NSIndexSet *)indexes
+                               inParent:(id)parent
+                              inserting:(BOOL)inserting
+                          withAnimation:(NSUInteger)animationOptions
+{
+  // GTK presents the structural model splice when the outline is reloaded.
+  _outlineItemUpdatePending = YES;
+}
+- (BOOL)moveRowAtIndex:(NSInteger)oldIndex toIndex:(NSInteger)newIndex
+{
+  if (!_model || !_table || _failed || [_table isKindOfClass:NSOutlineView.class])
+    return NO;
+  guint count = g_list_model_get_n_items(G_LIST_MODEL(_model));
+  if (count != (NSUInteger)[_table numberOfRows]
+      || oldIndex < 0 || (NSUInteger)oldIndex >= count
+      || newIndex < 0 || (NSUInteger)newIndex >= count)
+    return NO;
+  if (oldIndex == newIndex) return YES;
+
+  guint first = MIN(oldIndex, newIndex);
+  guint length = MAX(oldIndex, newIndex) - first + 1;
+  gpointer *items = g_new(gpointer, length);
+  for (guint i = 0; i < length; i++)
+    items[i] = g_list_model_get_item(G_LIST_MODEL(_model), first + i);
+
+  /* Splice the existing items in their new order, preserving their identity. */
+  gpointer moved = items[oldIndex - first];
+  if (oldIndex < newIndex) {
+    memmove(items, items + 1, (length - 1) * sizeof(*items));
+    items[length - 1] = moved;
+  } else {
+    memmove(items + 1, items, (length - 1) * sizeof(*items));
+    items[0] = moved;
+  }
+
+  BOOL synchronizing = _synchronizing;
+  _synchronizing = YES;
+  g_list_store_splice(_model, first, length, items, length);
+  _synchronizing = synchronizing;
+  for (guint i = 0; i < length; i++) g_object_unref(items[i]);
+  g_free(items);
+  [self selectionChanged:nil];
+  if (_dropFeedback != GSNativeTableDropFeedbackNone) updateTableDropFeedback(self);
+  return YES;
 }
 - (void)selectionChanged:(NSNotification *)notification
 {

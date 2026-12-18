@@ -23,6 +23,7 @@
   NSUInteger _generation;
   NSArray *_outlineItems;
   BOOL _outlineDisclosureChanged;
+  BOOL _outlineItemUpdatePending;
   GSNativeTableDropFeedback _dropFeedback;
   NSInteger _dropFeedbackRow;
 }
