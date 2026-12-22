@@ -1673,10 +1673,14 @@ static void gs_split_pane_slot_init(GSSplitPaneSlot *slot) {}
       if (![split.subviews isEqual:(id)g_object_get_data(G_OBJECT(widget),"appkit-split-panes")]) continue;
       GtkWidget *paned=widget;
       BOOL positionChanged=NO,nativeMoved=NO;
+      BOOL nativeGeometryReady=g_main_depth()==0 && gtk_widget_get_mapped(widget);
       for (NSUInteger i=0;i+1<split.subviews.count;i++) {
         nativeMoved|=g_object_get_data(G_OBJECT(paned),"appkit-split-moved")!=NULL;
-        g_object_set_data(G_OBJECT(paned),"appkit-split-moved",NULL);
         NSView *pane=split.subviews[i];
+        // Position changes are signalled before GTK allocates the panes.
+        // Leave the movement pending until readback has the new sizes.
+        int reflectedPosition=lround((split.isVertical?NSWidth(pane.frame):NSHeight(pane.frame))*_scale);
+        nativeGeometryReady &= abs(gtk_paned_get_position(GTK_PANED(paned))-reflectedPosition)<=1;
         GtkWidget *child=[self widgetForView:pane];
         NSValue *last=g_object_get_data(G_OBJECT(child),"appkit-reflected-frame");
         if (!last || !NSEqualRects(last.rectValue,pane.frame)) {
@@ -1689,8 +1693,14 @@ static void gs_split_pane_slot_init(GSSplitPaneSlot *slot) {}
         GtkWidget *child=[self widgetForView:pane];
         g_object_set_data_full(G_OBJECT(child),"appkit-reflected-frame",[[NSValue valueWithRect:pane.frame] retain],releaseObject);
       }
-      if(nativeMoved && !positionChanged && g_main_depth()==0)
-        [[NSNotificationCenter defaultCenter] postNotificationName:NSSplitViewDidResizeSubviewsNotification object:split];
+      if(nativeMoved && !positionChanged && nativeGeometryReady) {
+        paned=widget;
+        for(NSUInteger i=0;i+1<split.subviews.count;i++) {
+          g_object_set_data(G_OBJECT(paned),"appkit-split-moved",NULL);
+          paned=gtk_paned_get_end_child(GTK_PANED(paned));
+        }
+        GSNativeSplitViewDidResizeSubviews(split);
+      }
     } else if([view isKindOfClass:[NSTabView class]]) {
       NSTabView *tabs=(id)view;
       GtkWidget *stack=g_object_get_data(G_OBJECT(widget),"appkit-tab-stack");
