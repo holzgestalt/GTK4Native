@@ -12,10 +12,35 @@ static char layoutInputKey;
 // Retain the initial spring/strut coordinate system across native scene
 // replacement and reparenting. Compatibility readback must not become new
 // layout input when only part of the source hierarchy has caught up.
+// Whether a view's frame is the one its autoresizing mask gives it in its
+// superview's current size, from the layout input. An application that sets
+// such a frame itself, for example to keep a form as wide as its scroll
+// view, leaves the layout as it was.
+static BOOL autoresizedFrame(NSArray *input,NSView *view)
+{
+  if(!view.superview || !view.translatesAutoresizingMaskIntoConstraints) return NO;
+  NSRect start=[input[0] rectValue], frame=view.frame;
+  NSSize startParent=[input[1] sizeValue], parent=view.superview.bounds.size;
+  NSUInteger mask=view.autoresizingMask;
+  CGFloat positions[]={NSMinX(start),NSMinY(start)}, sizes[]={NSWidth(start),NSHeight(start)};
+  CGFloat parents[]={startParent.width,startParent.height}, now[]={parent.width,parent.height};
+  CGFloat framePositions[]={NSMinX(frame),NSMinY(frame)}, frameSizes[]={NSWidth(frame),NSHeight(frame)};
+  BOOL flex[2][3]={{(mask&NSViewMinXMargin)!=0,(mask&NSViewWidthSizable)!=0,(mask&NSViewMaxXMargin)!=0},
+    {(mask&NSViewMinYMargin)!=0,(mask&NSViewHeightSizable)!=0,(mask&NSViewMaxYMargin)!=0}};
+  for(int axis=0;axis<2;axis++) {
+    CGFloat lengths[]={MAX(0,positions[axis]),MAX(0,sizes[axis]),MAX(0,parents[axis]-positions[axis]-sizes[axis])};
+    CGFloat total=0; int count=0;
+    for(int i=0;i<3;i++) if(flex[axis][i]) { total+=lengths[i]; count++; }
+    CGFloat delta=now[axis]-parents[axis], share[2];
+    for(int i=0;i<2;i++) share[i]=flex[axis][i]?delta*(total>0?lengths[i]/total:1.0/count):0;
+    if(fabs(positions[axis]+share[0]-framePositions[axis])>1 || fabs(sizes[axis]+share[1]-frameSizes[axis])>1) return NO;
+  }
+  return YES;
+}
 static NSArray *layoutInput(NSView *view)
 {
   NSArray *input=objc_getAssociatedObject(view,&layoutInputKey);
-  if(!input || !NSEqualRects([input[2] rectValue],view.frame)) {
+  if(!input || (!NSEqualRects([input[2] rectValue],view.frame) && !autoresizedFrame(input,view))) {
     input=@[[NSValue valueWithRect:view.frame],
       [NSValue valueWithSize:view.superview?view.superview.bounds.size:NSZeroSize],
       [NSValue valueWithRect:view.frame]];
@@ -456,11 +481,44 @@ static BOOL drawingLeaf(NSView *view)
 { return [view isKindOfClass:[NSTextView class]] || [view isKindOfClass:[NSTableView class]] || [view isKindOfClass:[NSRulerView class]]; }
 static void splitPositionChanged(GObject *paned,GParamSpec *spec,gpointer bridge)
 { g_object_set_data(paned,"appkit-split-moved",GINT_TO_POINTER(1)); }
+/* As in AppKit, a pane that its split view does not resize keeps its size
+   when the window gets smaller, and the window stops at the size where the
+   panes that resize reach their minimum. GtkPaned instead shrinks the other
+   panes then, so the split's outermost GtkPaned asks for the current size
+   of the panes that keep theirs, and for the minimum of the others. The
+   panes' own minimums stay as they are, so a divider can still be dragged. */
+static int splitPartMinimum(GtkWidget *child,GtkOrientation orientation)
+{
+  int minimum=0;
+  if(child && gtk_widget_should_layout(child)) gtk_widget_measure(child,orientation,-1,&minimum,NULL,NULL,NULL);
+  return minimum;
+}
+static int splitHeldMinimum(GtkWidget *paned)
+{
+  GtkOrientation orientation=gtk_orientable_get_orientation(GTK_ORIENTABLE(paned));
+  BOOL horizontal=orientation==GTK_ORIENTATION_HORIZONTAL;
+  GtkWidget *start=gtk_paned_get_start_child(GTK_PANED(paned)), *end=gtk_paned_get_end_child(GTK_PANED(paned));
+  int handle=0;
+  for(GtkWidget *child=gtk_widget_get_first_child(paned);child;child=gtk_widget_get_next_sibling(child))
+    if(child!=start && child!=end) handle+=splitPartMinimum(child,orientation);
+  int startPart=splitPartMinimum(start,orientation);
+  if(start && !gtk_paned_get_resize_start_child(GTK_PANED(paned))) startPart=MAX(startPart,gtk_paned_get_position(GTK_PANED(paned)));
+  int endPart;
+  if(end && GTK_IS_PANED(end) && g_object_get_data(G_OBJECT(end),"appkit-view")==g_object_get_data(G_OBJECT(paned),"appkit-view"))
+    endPart=splitHeldMinimum(end);
+  else {
+    endPart=splitPartMinimum(end,orientation);
+    if(end && !gtk_paned_get_resize_end_child(GTK_PANED(paned)))
+      endPart=MAX(endPart,horizontal?gtk_widget_get_width(end):gtk_widget_get_height(end));
+  }
+  return startPart+handle+endPart;
+}
 static BOOL springsContainer(NSView *view,GtkWidget *widget);
 @interface GTK4NativeView (Private)
 - (GtkWidget *)build:(NSView *)view;
 - (void)configureNativeLayout:(NSView *)view;
 - (void)configureSpringsLayout:(NSView *)view;
+- (BOOL)relayoutChangedFrames;
 - (void)springs:(GSSpringsChild *)springs forChild:(NSView *)child ofView:(NSView *)view;
 - (GtkWidget *)arrangeStackChild:(NSView *)child widget:(GtkWidget *)nativeChild inStack:(NSStackView *)stack;
 - (void)entryChanged:(GtkWidget *)widget;
@@ -644,7 +702,7 @@ static GtkWidget *tabBarLabelNew(GTK4NativeView *bridge)
   gtk_widget_add_css_class(close,"circular");
   gtk_widget_set_focusable(close,FALSE);
   gtk_widget_set_valign(close,GTK_ALIGN_CENTER);
-  gtk_widget_set_tooltip_text(close,"Close Tab");
+  GTK4NativeSetTooltip(close,"Close Tab");
   g_signal_connect(close,"clicked",G_CALLBACK(tabBarCloseClicked),bridge);
   gtk_box_append(GTK_BOX(tab),image); gtk_box_append(GTK_BOX(tab),label); gtk_box_append(GTK_BOX(tab),close);
   g_object_set_data(G_OBJECT(tab),"appkit-tab-image",image);
@@ -906,11 +964,11 @@ static void disconnectBridgeCallbacks(GtkWidget *widget, gpointer bridge)
 }
 
 static NSArray *structure(NSView *view);
-static void documentStructureInternal(NSView *view,NSMutableArray *signature,BOOL root)
+static void documentStructureInternal(NSView *view,NSMutableArray *signature,BOOL root,BOOL frames)
 {
   id peer=GSNativeViewPeerForView(view);
   NSRect frame=[peer respondsToSelector:@selector(configurationFrameForView:)]?[peer configurationFrameForView:view]:view.frame;
-  [signature addObject:@[[NSValue valueWithPointer:view],[NSValue valueWithRect:root?NSZeroRect:frame],
+  [signature addObject:@[[NSValue valueWithPointer:view],[NSValue valueWithRect:root||!frames?NSZeroRect:frame],
     @(view.isFlipped),@(view.translatesAutoresizingMaskIntoConstraints),@(root?0:view.autoresizingMask)]];
   [signature addObject:structure(view)];
   NSArray *arranging=stackArrangingConstraints(view);
@@ -922,20 +980,28 @@ static void documentStructureInternal(NSView *view,NSMutableArray *signature,BOO
     [signature addObject:@[@(scroll.hasHorizontalScroller),@(scroll.hasVerticalScroller),@(scroll.borderType),
       @(scroll.rulersVisible),@(scroll.hasHorizontalRuler),@(scroll.hasVerticalRuler),
       [NSValue valueWithPointer:scroll.horizontalRulerView],[NSValue valueWithPointer:scroll.verticalRulerView]]];
-    if(scroll.documentView) documentStructureInternal(scroll.documentView,signature,YES);
+    if(scroll.documentView) documentStructureInternal(scroll.documentView,signature,YES,frames);
   } else if([view isKindOfClass:[NSSplitView class]]) {
     // Each pane owns its descendants. Changing an editor must not replace
     // the split or unmap its sibling's native list and scroll view.
     for(NSView *pane in view.subviews) [signature addObject:[NSValue valueWithPointer:pane]];
   } else {
     BOOL managed=[view isKindOfClass:[NSTabView class]] || [view isKindOfClass:[NSBox class]];
-    for(NSView *child in GTK4NativeChildrenForView(view)) documentStructureInternal(child,signature,managed);
+    for(NSView *child in GTK4NativeChildrenForView(view)) documentStructureInternal(child,signature,managed,frames);
   }
 }
 NSArray *GTK4NativeStructureForView(NSView *view)
 {
   NSMutableArray *signature=[NSMutableArray array];
-  documentStructureInternal(view,signature,YES);
+  documentStructureInternal(view,signature,YES,YES);
+  return signature;
+}
+// The signature without the frames: when only frames differ, a scene can
+// lay out its widgets again instead of building new ones.
+NSArray *GTK4NativeShapeForView(NSView *view)
+{
+  NSMutableArray *signature=[NSMutableArray array];
+  documentStructureInternal(view,signature,YES,NO);
   return signature;
 }
 
@@ -1064,7 +1130,7 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
 @public
   GTK4NativeView *bridge;
   GtkWidget *slot;
-  NSArray *signature;
+  NSArray *signature, *shape;
 }
 @end
 @implementation GTK4NativePane
@@ -1072,7 +1138,7 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
 {
   [bridge invalidate]; [bridge release];
   if(slot) g_object_unref(slot);
-  [signature release]; [super dealloc];
+  [signature release]; [shape release]; [super dealloc];
 }
 @end
 
@@ -1188,6 +1254,7 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
 {
   GTK4NativePane *pane=[GTK4NativePane new];
   pane->signature=[GTK4NativeStructureForView(view) copy];
+  pane->shape=[GTK4NativeShapeForView(view) copy];
   pane->bridge=[[GTK4NativeView alloc] initWithView:view scale:_scale];
   if(!pane->bridge) { [pane release]; return NULL; }
   pane->slot=g_object_new(gs_split_pane_slot_get_type(),NULL); g_object_ref_sink(pane->slot);
@@ -1206,6 +1273,12 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
     GTK4NativePane *pane=[_paneScenes objectForKey:view];
     gtk_widget_set_visible(pane->slot,!view.isHidden);
     NSArray *next=GTK4NativeStructureForView(view);
+    if(![pane->signature isEqual:next] && pane->bridge) {
+      // Only frames changed, as when an application lays out a form itself
+      // whenever its scroll view is resized: lay the widgets out again.
+      NSArray *shape=GTK4NativeShapeForView(view);
+      if([pane->shape isEqual:shape] && [pane->bridge relayoutChangedFrames]) ASSIGNCOPY(pane->signature,next);
+    }
     if(![pane->signature isEqual:next]) {
       [pane->bridge invalidate];
       if(pane->bridge && gtk_widget_get_parent(pane->bridge.widget)==pane->slot)
@@ -1218,6 +1291,7 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
         gtk_widget_set_parent(pane->bridge.widget,pane->slot);
       }
       ASSIGNCOPY(pane->signature,next);
+      ASSIGNCOPY(pane->shape,GTK4NativeShapeForView(view));
     }
     [pane->bridge synchronize];
   }
@@ -1401,7 +1475,7 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
     GtkWidget *add=gtk_button_new_from_icon_name("tab-new-symbolic");
     gtk_widget_add_css_class(add,"flat");
     gtk_widget_set_valign(add,GTK_ALIGN_CENTER);
-    gtk_widget_set_tooltip_text(add,"New Tab");
+    GTK4NativeSetTooltip(add,"New Tab");
     g_object_set_data(G_OBJECT(add),"appkit-tab-notebook",widget);
     g_signal_connect(add,"clicked",G_CALLBACK(tabBarAddClicked),self);
     gtk_notebook_set_action_widget(GTK_NOTEBOOK(widget),add,GTK_PACK_END);
@@ -1870,6 +1944,37 @@ static BOOL springsContainer(NSView *view,GtkWidget *widget)
     g_object_set_data_full(G_OBJECT(widget),"appkit-springs",springs,g_free);
   }
 }
+// Lays out containers again whose children's frames the application changed,
+// with their widgets as they are. Returns NO, changing nothing, when one of
+// them was arranged from its children's order (a GtkBox), which new frames
+// can change: the scene must then be built again.
+- (BOOL)relayoutChangedFrames
+{
+  if(_invalidated) return NO;
+  NSMutableArray *containers=[NSMutableArray array];
+  for(NSView *view in _widgets) {
+    if([_paneScenes objectForKey:view]) continue;
+    if(!layoutContainer(view) || [view isKindOfClass:[NSSplitView class]] || drawingLeaf(view)) continue;
+    GtkWidget *widget=[[_widgets objectForKey:view] pointerValue];
+    BOOL changed=objc_getAssociatedObject(view,&layoutInputKey)!=layoutInput(view);
+    for(NSView *child in GTK4NativeChildrenForView(view))
+      changed|=objc_getAssociatedObject(child,&layoutInputKey)!=layoutInput(child);
+    if(!changed) continue;
+    if(!G_TYPE_CHECK_INSTANCE_TYPE(widget,gs_native_container_get_type())
+        || g_object_get_data(G_OBJECT(widget),"appkit-native-stack")) return NO;
+    [containers addObject:view];
+  }
+  for(NSView *view in containers) {
+    GtkWidget *widget=[[_widgets objectForKey:view] pointerValue];
+    if(springsContainer(view,widget)) [self configureSpringsLayout:view];
+    else {
+      gtk_widget_set_layout_manager(widget,GTK4NativeAutoLayoutNew());
+      [self configureNativeLayout:view];
+    }
+    gtk_widget_queue_resize(widget);
+  }
+  return YES;
+}
 // Describes a container's Auto Layout constraints to its GTK layout manager
 // (see GTK4NativeAutoLayout.h). No shadow NSViews or GNUstep layout engine
 // participate in allocation or scrolling.
@@ -2041,7 +2146,7 @@ static BOOL springsContainer(NSView *view,GtkWidget *widget)
     if([_paneScenes objectForKey:view]) continue;
     if ([view isKindOfClass:[NSTableView class]] && [view valueForKey:@"_nativeTableView"]) continue;
     gtk_widget_set_visible(widget, ![view isHidden]);
-    gtk_widget_set_tooltip_text(widget, [[view toolTip] UTF8String]);
+    GTK4NativeSetTooltip(widget, [[view toolTip] UTF8String]);
     if ([view isKindOfClass:[NSControl class]]) controlSensitive(widget, [(NSControl *)view isEnabled]);
     if ([view isKindOfClass:[NSRulerView class]]) {
       NSRulerView *ruler=(id)view;
@@ -2074,6 +2179,14 @@ static BOOL springsContainer(NSView *view,GtkWidget *widget)
       if(positionChanged) for(NSView *pane in split.subviews) {
         GtkWidget *child=[self widgetForView:pane];
         g_object_set_data_full(G_OBJECT(child),"appkit-reflected-frame",[[NSValue valueWithRect:pane.frame] retain],releaseObject);
+      }
+      if(GTK_IS_PANED(widget) && gtk_widget_get_mapped(widget) && g_main_depth()==0) {
+        int held=splitHeldMinimum(widget);
+        if(held!=GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget),"appkit-held-minimum"))) {
+          g_object_set_data(G_OBJECT(widget),"appkit-held-minimum",GINT_TO_POINTER(held));
+          BOOL horizontal=gtk_orientable_get_orientation(GTK_ORIENTABLE(widget))==GTK_ORIENTATION_HORIZONTAL;
+          gtk_widget_set_size_request(widget,horizontal?held:-1,horizontal?-1:held);
+        }
       }
       if(nativeMoved && !positionChanged && nativeGeometryReady) {
         paned=widget;
@@ -2314,7 +2427,7 @@ static BOOL springsContainer(NSView *view,GtkWidget *widget)
       for (GtkWidget *segment = gtk_widget_get_first_child(widget); segment; segment = gtk_widget_get_next_sibling(segment), i++) {
         gtk_widget_set_sensitive(segment, [segments isEnabled] && [segments isEnabledForSegment:i]);
         NSString *tip = [(NSSegmentedCell *)segments.cell toolTipForSegment:i];
-        gtk_widget_set_tooltip_text(segment, [tip UTF8String]);
+        GTK4NativeSetTooltip(segment, [tip UTF8String]);
         buttonContent(segment, [segments labelForSegment:i], [segments imageForSegment:i], NSImageLeft, NSRoundedBezelStyle, NSControlBorderShapeAutomatic, YES, _scale);
         CGFloat width = [segments widthForSegment:i];
         gtk_widget_set_size_request(segment, width > 0 ? lround(width*_scale) : -1, -1);
@@ -2424,7 +2537,7 @@ static BOOL springsContainer(NSView *view,GtkWidget *widget)
     // An edited document's title starts with a dot, as in GNOME's editors.
     NSString *title=item.isEdited?[@"\u2022 " stringByAppendingString:item.title]:item.title;
     if(g_strcmp0(gtk_label_get_text(GTK_LABEL(label)),title.UTF8String)) gtk_label_set_text(GTK_LABEL(label),title.UTF8String);
-    gtk_widget_set_tooltip_text(tab,item.toolTip.UTF8String);
+    GTK4NativeSetTooltip(tab,item.toolTip.UTF8String);
     if(g_object_get_data(G_OBJECT(image),"appkit-image")!=item.image) {
       GdkTexture *texture=item.image?imageTexture(item.image):NULL;
       gtk_image_set_from_paintable(GTK_IMAGE(image),texture?GDK_PAINTABLE(texture):NULL);

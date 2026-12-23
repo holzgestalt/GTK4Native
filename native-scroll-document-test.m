@@ -95,7 +95,11 @@ int main(void)
   GtkWidget *child=[host->_nativeControls widgetForView:first];
   CHECK(GTK_IS_SCROLLED_WINDOW(native) && GTK_IS_BUTTON(child),@"whole document uses a real GTK scrolled window");
   GtkWidget *root=gtk_widget_get_parent(child);
-  CHECK(GTK4NativeIsSolverLayout(gtk_widget_get_layout_manager(root)),@"GTK owns the document constraint solver");
+  // Children placed by autoresizing masks alone need no solver: their
+  // container lays them out itself, without a layout manager.
+  CHECK(GTK4NativeIsSolverLayout(gtk_widget_get_layout_manager(root))
+    || (!gtk_widget_get_layout_manager(root) && g_object_get_data(G_OBJECT(child),"appkit-springs")),
+    @"GTK lays out the document");
   CHECK(host->_nativeRegions.count==1,@"one stable viewport cutout replaces per-control cutouts");
   GtkAdjustment *v=gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(native));
   graphene_rect_t original=bounds(child,native);

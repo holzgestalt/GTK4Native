@@ -20,6 +20,7 @@
 @protocol GTK4CSConstraint <NSObject>
 - (id)initLinearConstraintWithExpression:(id)expression strength:(id)strength variable:(id)variable;
 - (id)initLinearInequityConstraintWithExpression:(id)expression;
+- (id)initEditConstraintWithVariable:(id)variable strength:(id)strength;
 - (void)setStrength:(id)strength;
 @end
 @protocol GTK4CSSolver <NSObject>
@@ -27,6 +28,7 @@
 - (void)beginUpdates;
 - (void)endUpdates;
 - (void)addConstraint:(id)constraint;
+- (void)suggestEditVariable:(id)variable equals:(CGFloat)value;
 @end
 
 static Class VariableClass, ExpressionClass, StrengthClass, ConstraintClass, SolverClass;
@@ -42,7 +44,9 @@ static gboolean solverAvailable(void)
     SolverClass=NSClassFromString(@"GSCassowarySolver");
     available=VariableClass && ExpressionClass && StrengthClass && ConstraintClass && SolverClass
       && [SolverClass instancesRespondToSelector:@selector(enablePriorityLevels)]
-      && [SolverClass instancesRespondToSelector:@selector(beginUpdates)];
+      && [SolverClass instancesRespondToSelector:@selector(beginUpdates)]
+      && [SolverClass instancesRespondToSelector:@selector(suggestEditVariable:equals:)]
+      && [ConstraintClass instancesRespondToSelector:@selector(initEditConstraintWithVariable:strength:)];
     if(!available)
       g_warning("GTK4Native: libs-gui's constraint solver is unavailable; using GtkConstraintLayout");
   }
@@ -70,14 +74,6 @@ static double priorityForStrength(int strength)
   return MIN(999,MAX(ShrinkPriority*10,strength/1000.0));
 }
 
-typedef struct {
-  GtkLayoutManager parent;
-  GPtrArray *constraints;
-  GPtrArray *guides;
-} GTK4NativeAutoLayout;
-typedef struct { GtkLayoutManagerClass parent; } GTK4NativeAutoLayoutClass;
-G_DEFINE_TYPE(GTK4NativeAutoLayout, gtk4_native_auto_layout, GTK_TYPE_LAYOUT_MANAGER)
-
 /* One solve. Variables exist for the container size, and for the frame of
  * each child and guide. The container's own origin is (0,0). */
 typedef struct {
@@ -92,6 +88,19 @@ typedef struct {
   id<GTK4CSSolver> solver;
   gboolean rtl;
 } Solve;
+
+typedef struct {
+  GtkLayoutManager parent;
+  GPtrArray *constraints;
+  GPtrArray *guides;
+  /* The allocation's solver, kept while its input is the same: a new
+     allocation only suggests the container's size to it (edit variables),
+     instead of building every constraint again. */
+  Solve allocation;
+  GArray *allocationInput;
+} GTK4NativeAutoLayout;
+typedef struct { GtkLayoutManagerClass parent; } GTK4NativeAutoLayoutClass;
+G_DEFINE_TYPE(GTK4NativeAutoLayout, gtk4_native_auto_layout, GTK_TYPE_LAYOUT_MANAGER)
 
 static id strengthObject(double priority)
 { return [[[StrengthClass alloc] initWithName:nil strength:priority] autorelease]; }
@@ -298,21 +307,118 @@ static void autoLayoutMeasure(GtkLayoutManager *manager,GtkWidget *widget,GtkOri
   if(naturalBaseline) *naturalBaseline=-1;
 }
 
+/* Everything a solve depends on besides the container's size: the children
+ * and their sizes, the guides and their sizes, and the direction. GtkConstraint
+ * objects cannot change, and adding one drops the kept solver. */
+static GArray *allocationInput(GTK4NativeAutoLayout *self,GtkWidget *widget)
+{
+  GArray *input=g_array_new(FALSE,FALSE,sizeof(gint64));
+  gint64 value=gtk_widget_get_direction(widget)==GTK_TEXT_DIR_RTL; g_array_append_val(input,value);
+  for(GtkWidget *child=gtk_widget_get_first_child(widget);child;child=gtk_widget_get_next_sibling(child)) {
+    gint64 values[6]={(gint64)(gintptr)child,gtk_widget_should_layout(child)};
+    if(values[1]) {
+      GtkRequisition minimum,natural;
+      gtk_widget_get_preferred_size(child,&minimum,&natural);
+      values[2]=minimum.width; values[3]=minimum.height; values[4]=natural.width; values[5]=natural.height;
+    }
+    g_array_append_vals(input,values,6);
+  }
+  for(guint i=0;i<self->guides->len;i++) {
+    GtkConstraintGuide *guide=g_ptr_array_index(self->guides,i);
+    int sizes[6]={0,0,0,0,G_MAXINT,G_MAXINT};
+    gtk_constraint_guide_get_min_size(guide,&sizes[0],&sizes[1]);
+    gtk_constraint_guide_get_nat_size(guide,&sizes[2],&sizes[3]);
+    gtk_constraint_guide_get_max_size(guide,&sizes[4],&sizes[5]);
+    gint64 values[7]={(gint64)(gintptr)guide,gtk_constraint_guide_get_strength(guide),sizes[0],sizes[1],sizes[2],sizes[3],sizes[4]};
+    g_array_append_vals(input,values,7);
+    value=sizes[5]; g_array_append_val(input,value);
+  }
+  return input;
+}
+static gboolean sameInput(GArray *a,GArray *b)
+{ return a && b && a->len==b->len && !memcmp(a->data,b->data,a->len*sizeof(gint64)); }
+
+static void retainSolve(Solve *solve,BOOL retain)
+{
+  NSMutableArray *objects=[NSMutableArray arrayWithObject:solve->solver];
+  [objects addObject:solve->container.width]; [objects addObject:solve->container.height];
+  for(guint i=0;solve->storage && i<solve->storage->len;i++) {
+    Item *item=&g_array_index(solve->storage,Item,i);
+    [objects addObject:item->left]; [objects addObject:item->top];
+    [objects addObject:item->width]; [objects addObject:item->height];
+  }
+  for(id object in objects) { if(retain) [object retain]; else [object release]; }
+}
+static void dropAllocation(GTK4NativeAutoLayout *self)
+{
+  if(self->allocation.solver) { retainSolve(&self->allocation,NO); solveFree(&self->allocation); }
+  memset(&self->allocation,0,sizeof(Solve));
+  if(self->allocationInput) g_array_unref(self->allocationInput);
+  self->allocationInput=NULL;
+}
+
+/* Solves the allocation, with the kept solver when the input is the same.
+ * The allocation is suggested just below required: when GTK allocates less
+ * than the required minimum, children overflow (and are clipped) instead of
+ * keeping a stale layout. */
+static BOOL solveAllocation(GTK4NativeAutoLayout *self,GtkWidget *widget,int width,int height)
+{
+  GArray *input=allocationInput(self,widget);
+  if(sameInput(input,self->allocationInput)) {
+    g_array_unref(input);
+    @try {
+      [self->allocation.solver suggestEditVariable:self->allocation.container.width equals:width];
+      [self->allocation.solver suggestEditVariable:self->allocation.container.height equals:height];
+      return YES;
+    } @catch(NSException *exception) {}
+    dropAllocation(self);
+    input=allocationInput(self,widget);
+  }
+  dropAllocation(self);
+  Solve solve={0};
+  if(!solveWithFallback(self,widget,&solve,-1,0,-1,0)) { solveFree(&solve); g_array_unref(input); return NO; }
+  @try {
+    id strength=strengthObject(ContainerPriority);
+    for(int axis=0;axis<2;axis++) {
+      id edit=[[ConstraintClass alloc] initEditConstraintWithVariable:axis?solve.container.height:solve.container.width strength:strength];
+      [solve.solver addConstraint:edit];
+      [edit release];
+    }
+    [solve.solver suggestEditVariable:solve.container.width equals:width];
+    [solve.solver suggestEditVariable:solve.container.height equals:height];
+  } @catch(NSException *exception) {
+    solveFree(&solve); g_array_unref(input); return NO;
+  }
+  self->allocation=solve;
+  retainSolve(&self->allocation,YES);
+  self->allocationInput=input;
+  return YES;
+}
+
 static void autoLayoutAllocate(GtkLayoutManager *manager,GtkWidget *widget,int width,int height,int baseline)
 {
   GTK4NativeAutoLayout *self=(GTK4NativeAutoLayout *)manager;
   @autoreleasepool {
-    Solve solve={0};
-    // The allocation is suggested just below required: when GTK allocates
-    // less than the required minimum, children overflow (and are clipped)
-    // instead of keeping a stale layout.
-    BOOL solved=solveWithFallback(self,widget,&solve,width,ContainerPriority,height,ContainerPriority);
+    BOOL solved=solveAllocation(self,widget,width,height);
+    Solve check={0};
+    BOOL checking=solved && g_getenv("GTK4_NATIVE_CHECK_SOLVER")
+      && solveWithFallback(self,widget,&check,width,ContainerPriority,height,ContainerPriority);
     for(GtkWidget *child=gtk_widget_get_first_child(widget);child;child=gtk_widget_get_next_sibling(child)) {
       if(!gtk_widget_should_layout(child)) continue;
       GtkRequisition minimum;
       gtk_widget_get_preferred_size(child,&minimum,NULL);
       GtkAllocation allocation={0,0,minimum.width,minimum.height};
-      Item *item=solved?g_hash_table_lookup(solve.items,child):NULL;
+      Item *item=solved?g_hash_table_lookup(self->allocation.items,child):NULL;
+      Item *expected=checking?g_hash_table_lookup(check.items,child):NULL;
+      if(item && expected) {
+        double a[4]={[item->left value],[item->top value],[item->width value],[item->height value]};
+        double b[4]={[expected->left value],[expected->top value],[expected->width value],[expected->height value]};
+        for(int i=0;i<4;i++) if(fabs(a[i]-b[i])>0.5) {
+          g_warning("GTK4Native: kept solver of %s at %dx%d: %s %.1f,%.1f %.1fx%.1f, from scratch %.1f,%.1f %.1fx%.1f",
+            G_OBJECT_TYPE_NAME(widget),width,height,G_OBJECT_TYPE_NAME(child),a[0],a[1],a[2],a[3],b[0],b[1],b[2],b[3]);
+          break;
+        }
+      }
       if(item) {
         allocation.x=floor([item->left value]);
         allocation.y=floor([item->top value]);
@@ -321,13 +427,14 @@ static void autoLayoutAllocate(GtkLayoutManager *manager,GtkWidget *widget,int w
       }
       gtk_widget_size_allocate(child,&allocation,-1);
     }
-    solveFree(&solve);
+    solveFree(&check);
   }
 }
 
 static void autoLayoutFinalize(GObject *object)
 {
   GTK4NativeAutoLayout *self=(GTK4NativeAutoLayout *)object;
+  dropAllocation(self);
   g_ptr_array_unref(self->constraints);
   g_ptr_array_unref(self->guides);
   G_OBJECT_CLASS(gtk4_native_auto_layout_parent_class)->finalize(object);
@@ -364,6 +471,7 @@ void GTK4NativeAutoLayoutAddConstraint(GtkLayoutManager *manager,GtkConstraint *
     return;
   }
   g_ptr_array_add(((GTK4NativeAutoLayout *)manager)->constraints,constraint);
+  dropAllocation((GTK4NativeAutoLayout *)manager);
   gtk_layout_manager_layout_changed(manager);
 }
 
@@ -374,5 +482,6 @@ void GTK4NativeAutoLayoutAddGuide(GtkLayoutManager *manager,GtkConstraintGuide *
     return;
   }
   g_ptr_array_add(((GTK4NativeAutoLayout *)manager)->guides,guide);
+  dropAllocation((GTK4NativeAutoLayout *)manager);
   gtk_layout_manager_layout_changed(manager);
 }

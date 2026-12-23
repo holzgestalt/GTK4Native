@@ -504,7 +504,7 @@ static gboolean controlDefaultKey(GtkEventControllerKey *controller, guint keyva
           : MAX(0, ((int)lround(iconSize * 1.5) - flatIconSize) / 2);
         _nativeToolbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
         gtk_widget_set_hexpand(_nativeToolbar, TRUE);
-        gtk_widget_set_tooltip_text(_nativeToolbar, [[window title] UTF8String]);
+        GTK4NativeSetTooltip(_nativeToolbar, [[window title] UTF8String]);
         _nativeToolbarItems = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
         _nativeToolbarSearch = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
         BOOL pinLeadingActions = NO;
@@ -522,7 +522,7 @@ static gboolean controlDefaultKey(GtkEventControllerKey *controller, guint keyva
         gtk_box_append(GTK_BOX(_nativeToolbar), scroller);
         _toolbarOverflow = gtk_menu_button_new();
         gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(_toolbarOverflow), "view-more-symbolic");
-        gtk_widget_set_tooltip_text(_toolbarOverflow, "More toolbar actions");
+        GTK4NativeSetTooltip(_toolbarOverflow, "More toolbar actions");
         GtkWidget *popover = gtk_popover_new();
         GtkWidget *overflowItems = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
         gtk_popover_set_child(GTK_POPOVER(popover), overflowItems);
@@ -559,7 +559,7 @@ static gboolean controlDefaultKey(GtkEventControllerKey *controller, guint keyva
               GtkWidget *image = [control imageForSegment:segment] ? toolbarImage([control imageForSegment:segment], gtk_widget_get_scale_factor(_host), iconSize) : NULL;
               if (image) gtk_button_set_child(GTK_BUTTON(part), image);
               else gtk_button_set_label(GTK_BUTTON(part), [[control labelForSegment:segment] UTF8String]);
-              gtk_widget_set_tooltip_text(part, [[control labelForSegment:segment] UTF8String]);
+              GTK4NativeSetTooltip(part, [[control labelForSegment:segment] UTF8String]);
               g_object_set_data(G_OBJECT(part), "appkit-segment", GINT_TO_POINTER(segment));
               g_signal_connect(part, "clicked", G_CALLBACK(toolbarSegmentClicked), item);
               gtk_box_append(GTK_BOX(widget), part);
@@ -621,7 +621,7 @@ static gboolean controlDefaultKey(GtkEventControllerKey *controller, guint keyva
             g_signal_connect(widget, "clicked", G_CALLBACK(toolbarClicked), item);
           }
           g_object_set_data_full(G_OBJECT(widget), "appkit-toolbar-item", [item retain], toolbarItemReleased);
-          gtk_widget_set_tooltip_text(widget, [([item toolTip] ?: [item label]) UTF8String]);
+          GTK4NativeSetTooltip(widget, [([item toolTip] ?: [item label]) UTF8String]);
           GtkWidget *group = [[item view] isKindOfClass:[NSSearchField class]] ? _nativeToolbarSearch
             : pinLeadingActions ? _nativeToolbarSelections : _nativeToolbarItems;
           gtk_box_append(GTK_BOX(group), widget);
@@ -767,7 +767,7 @@ static gboolean controlDefaultKey(GtkEventControllerKey *controller, guint keyva
     NSString *nativeTitle = documentEdited ? [title stringByAppendingString:@" •"] : title;
     gtk_window_set_title(GTK_WINDOW(_host), [nativeTitle UTF8String]);
     [self setSubtitle:[window subtitle]];
-    if (_nativeToolbar) gtk_widget_set_tooltip_text(_nativeToolbar, [nativeTitle UTF8String]);
+    if (_nativeToolbar) GTK4NativeSetTooltip(_nativeToolbar, [nativeTitle UTF8String]);
   }
 }
 - (void)setSubtitle:(NSString *)subtitle
