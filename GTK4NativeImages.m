@@ -46,6 +46,10 @@ static const struct { NSString *name; const char *icons[3]; } systemSymbols[] = 
   {@"xmark", {"window-close-symbolic", NULL, NULL}},
   {@"play.fill", {"media-playback-start-symbolic", NULL, NULL}},
   {@"stop.fill", {"media-playback-stop-symbolic", NULL, NULL}},
+  {@"sidebar.left", {"sidebar-show-symbolic", NULL, NULL}},
+  {@"sidebar.leading", {"sidebar-show-symbolic", NULL, NULL}},
+  {@"sidebar.right", {"sidebar-show-right-symbolic", NULL, NULL}},
+  {@"sidebar.trailing", {"sidebar-show-right-symbolic", NULL, NULL}},
 };
 
 NSString *GTK4NativeSystemSymbolNameForImage(NSImage *image)
