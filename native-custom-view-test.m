@@ -8,6 +8,11 @@
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
 #include <dlfcn.h>
+/* GTK solves the constraints: in the theme's own layout manager, or in
+   GtkConstraintLayout where libs-gui's solver is unavailable. */
+static gboolean GTK4NativeIsSolverLayout(GtkLayoutManager *layout)
+{ return layout && (GTK_IS_CONSTRAINT_LAYOUT(layout) || !g_strcmp0(G_OBJECT_TYPE_NAME(layout),"GTK4NativeAutoLayout")); }
+
 #define CHECK(c,m) NSCAssert((c),(m))
 @interface WrappedCanvas : NSView
 {
@@ -152,7 +157,7 @@ int main(void)
     @"complete window hosts custom drawing, native controls and nested scrolling in GTK");
   CHECK(host->_nativeRegions.count==1,@"complete native window has one stable content region");
   CHECK([GSNativeViewPeerForView(canvas) ownsLayoutForNativeView:canvas],@"native peer owns custom layout");
-  CHECK(GTK_IS_CONSTRAINT_LAYOUT(gtk_widget_get_layout_manager(native)),@"custom children use GTK layout");
+  CHECK(GTK4NativeIsSolverLayout(gtk_widget_get_layout_manager(native)),@"custom children use GTK layout");
   display=gdk_x11_display_get_xdisplay(gtk_widget_get_display(native));
   void *lib=dlopen("libXtst.so.6",RTLD_NOW); CHECK(lib,@"real input support");
   motionEvent=dlsym(lib,"XTestFakeMotionEvent"); buttonEvent=dlsym(lib,"XTestFakeButtonEvent"); keyEvent=dlsym(lib,"XTestFakeKeyEvent");

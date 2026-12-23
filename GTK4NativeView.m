@@ -5,6 +5,7 @@
 #import "GTK4NativeStepper.h"
 #import "GTK4NativeTable.h"
 #import "GTK4NativeMenu.h"
+#import "GTK4NativeAutoLayout.h"
 #import <GNUstepGUI/GSTabBar.h>
 #include <objc/runtime.h>
 static char layoutInputKey;
@@ -79,20 +80,21 @@ static void splitMinimumRequest(GtkWidget *widget,BOOL vertical,CGFloat minimum,
   else height=MAX(height,lround(minimum*scale));
   gtk_widget_set_size_request(widget,width,height);
 }
-// GTK 4.18's soft-inequality path unrefs its error variable twice. Use a
-// nonnegative slack guide and a soft equality instead; all solving stays in GTK.
-// Upstream fix: gtkconstraintsolver.c, gtk_constraint_solver_new_expression().
-static GtkConstraint *nativeConstraint(GtkConstraintLayout *layout,gpointer target,GtkConstraintAttribute targetAttr,
+// GTK 4.18's soft-inequality path unrefs its error variable twice. With the
+// GtkConstraintLayout fallback, use a nonnegative slack guide and a soft
+// equality instead. Upstream fix: gtk_constraint_solver_new_expression().
+static GtkConstraint *nativeConstraint(GtkLayoutManager *layout,gpointer target,GtkConstraintAttribute targetAttr,
   GtkConstraintRelation relation,gpointer source,GtkConstraintAttribute sourceAttr,double multiplier,double constant,int strength)
 {
-  if(gtk_get_major_version()==4 && gtk_get_minor_version()<=18
+  // Only GtkConstraintLayout, the fallback when libs-gui's solver is missing.
+  if(GTK_IS_CONSTRAINT_LAYOUT(layout) && gtk_get_major_version()==4 && gtk_get_minor_version()<=18
       && relation!=GTK_CONSTRAINT_RELATION_EQ && strength!=GTK_CONSTRAINT_STRENGTH_REQUIRED) {
     GtkConstraintGuide *slack=gtk_constraint_guide_new();
     gtk_constraint_guide_set_strength(slack,GTK_CONSTRAINT_STRENGTH_WEAK);
-    gtk_constraint_layout_add_guide(layout,slack);
+    GTK4NativeAutoLayoutAddGuide(layout,slack);
     GtkConstraintAttribute bound=relation==GTK_CONSTRAINT_RELATION_GE?GTK_CONSTRAINT_ATTRIBUTE_LEFT:GTK_CONSTRAINT_ATTRIBUTE_RIGHT;
     GtkConstraintAttribute edge=relation==GTK_CONSTRAINT_RELATION_GE?GTK_CONSTRAINT_ATTRIBUTE_RIGHT:GTK_CONSTRAINT_ATTRIBUTE_LEFT;
-    gtk_constraint_layout_add_constraint(layout,gtk_constraint_new(slack,bound,GTK_CONSTRAINT_RELATION_EQ,
+    GTK4NativeAutoLayoutAddConstraint(layout,gtk_constraint_new(slack,bound,GTK_CONSTRAINT_RELATION_EQ,
       source,sourceAttr,multiplier,constant,GTK_CONSTRAINT_STRENGTH_REQUIRED));
     return gtk_constraint_new(target,targetAttr,GTK_CONSTRAINT_RELATION_EQ,slack,edge,1,0,strength);
   }
@@ -160,13 +162,68 @@ static void containerSnapshot(GtkWidget *widget,GtkSnapshot *snapshot)
     gtk_widget_snapshot_child(widget,child,snapshot);
   }
 }
+/* A container whose children all use autoresizing masks needs no solver:
+   each edge is a linear function of the container's size. Such containers
+   lay out their children directly (the container has no layout manager). */
+typedef struct {
+  double positionWeight[2],positionConstant[2],sizeWeight[2],sizeConstant[2];
+  gboolean contained;
+} GSSpringsChild;
+static GSSpringsChild *springsChild(GtkWidget *child)
+{ return g_object_get_data(G_OBJECT(child),"appkit-springs"); }
+static void containerMeasure(GtkWidget *widget,GtkOrientation orientation,int forSize,
+  int *minimum,int *natural,int *minimumBaseline,int *naturalBaseline)
+{
+  int axis=orientation==GTK_ORIENTATION_HORIZONTAL?0:1;
+  double lower=0;
+  for (GtkWidget *child=gtk_widget_get_first_child(widget);child;child=gtk_widget_get_next_sibling(child)) {
+    GSSpringsChild *springs=springsChild(child);
+    if (!springs || !gtk_widget_should_layout(child)) continue;
+    double pw=springs->positionWeight[axis],pc=springs->positionConstant[axis];
+    double sw=springs->sizeWeight[axis],sc=springs->sizeConstant[axis];
+    int childMinimum=0; gtk_widget_measure(child,orientation,-1,&childMinimum,NULL,NULL,NULL);
+    // Each bound is the smallest container size at which the child keeps its
+    // native minimum and, if it started inside, stays inside.
+    if (sw>0) lower=MAX(lower,(childMinimum-sc)/sw);
+    if (springs->contained) {
+      if (pw>0) lower=MAX(lower,-pc/pw);
+      if (1-pw-sw>0) lower=MAX(lower,(pc+(sw>0?sc:MAX(sc,childMinimum)))/(1-pw-sw));
+    }
+  }
+  *minimum=(int)ceil(lower-.001);
+  int preferred=GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget),axis==0?"appkit-natural-width":"appkit-natural-height"));
+  *natural=MAX(*minimum,preferred);
+}
+static void containerAllocate(GtkWidget *widget,int width,int height,int baseline)
+{
+  int size[2]={width,height};
+  for (GtkWidget *child=gtk_widget_get_first_child(widget);child;child=gtk_widget_get_next_sibling(child)) {
+    if (!gtk_widget_should_layout(child)) continue;
+    GSSpringsChild *springs=springsChild(child);
+    int origin[2]={0,0},extent[2]={0,0};
+    for (int axis=0;axis<2;axis++) {
+      int childMinimum=0;
+      gtk_widget_measure(child,axis==0?GTK_ORIENTATION_HORIZONTAL:GTK_ORIENTATION_VERTICAL,-1,&childMinimum,NULL,NULL,NULL);
+      if (springs) {
+        origin[axis]=lround(springs->positionWeight[axis]*size[axis]+springs->positionConstant[axis]);
+        extent[axis]=lround(springs->sizeWeight[axis]*size[axis]+springs->sizeConstant[axis]);
+      }
+      extent[axis]=MAX(extent[axis],childMinimum);
+    }
+    GskTransform *transform=gsk_transform_translate(NULL,&GRAPHENE_POINT_INIT(origin[0],origin[1]));
+    gtk_widget_allocate(child,extent[0],extent[1],-1,transform);
+  }
+}
 static void gs_native_container_class_init(GSNativeContainerClass *cls)
 {
   G_OBJECT_CLASS(cls)->dispose=containerDispose;
   GTK_WIDGET_CLASS(cls)->snapshot=containerSnapshot;
+  // Used only while the container has no layout manager.
+  GTK_WIDGET_CLASS(cls)->measure=containerMeasure;
+  GTK_WIDGET_CLASS(cls)->size_allocate=containerAllocate;
 }
 static void gs_native_container_init(GSNativeContainer *container)
-{ gtk_widget_set_layout_manager(GTK_WIDGET(container),gtk_constraint_layout_new()); }
+{ gtk_widget_set_layout_manager(GTK_WIDGET(container),GTK4NativeAutoLayoutNew()); }
 
 static GtkConstraintAttribute attribute(NSLayoutAttribute attr)
 {
@@ -399,9 +456,12 @@ static BOOL drawingLeaf(NSView *view)
 { return [view isKindOfClass:[NSTextView class]] || [view isKindOfClass:[NSTableView class]] || [view isKindOfClass:[NSRulerView class]]; }
 static void splitPositionChanged(GObject *paned,GParamSpec *spec,gpointer bridge)
 { g_object_set_data(paned,"appkit-split-moved",GINT_TO_POINTER(1)); }
+static BOOL springsContainer(NSView *view,GtkWidget *widget);
 @interface GTK4NativeView (Private)
 - (GtkWidget *)build:(NSView *)view;
 - (void)configureNativeLayout:(NSView *)view;
+- (void)configureSpringsLayout:(NSView *)view;
+- (void)springs:(GSSpringsChild *)springs forChild:(NSView *)child ofView:(NSView *)view;
 - (GtkWidget *)arrangeStackChild:(NSView *)child widget:(GtkWidget *)nativeChild inStack:(NSStackView *)stack;
 - (void)entryChanged:(GtkWidget *)widget;
 - (void)showSearchMenuForEntry:(GtkWidget *)entry;
@@ -920,13 +980,14 @@ static NSArray *structure(NSView *view)
   return @[];
 }
 
-/* NSSplitView sizes its panes itself, within its own and its delegate's
-   limits; it never asks a pane's content for a minimum. The slot reports
-   those limits (its size request) and gives the content whatever the divider
-   leaves. GTK 4.18's shared constraint solver can also report a container's
-   current size as its minimum once its objective is corrupted (removing a
-   soft constraint adds its error terms to the objective again instead of
-   subtracting them), which would lock the divider where it is. */
+/* NSSplitView sizes its panes within its own and its delegate's limits (the
+   slot's size request), and, as in Cocoa, within the required constraints
+   of the pane's content: they limit the divider and the window. GTK 4.18's
+   shared constraint solver can report a container's current size as its
+   minimum once its objective is corrupted (removing a soft constraint adds
+   its error terms to the objective again instead of subtracting them), which
+   would lock the divider where it is; with that fallback layout the slot
+   leaves the content's minimum out. */
 typedef struct { GtkWidget parent; } GSSplitPaneSlot;
 typedef struct { GtkWidgetClass parent; } GSSplitPaneSlotClass;
 G_DEFINE_TYPE(GSSplitPaneSlot, gs_split_pane_slot, GTK_TYPE_WIDGET)
@@ -942,7 +1003,8 @@ static void slotMeasure(GtkWidget *widget,GtkOrientation orientation,int forSize
   *minimum=0; *natural=0;
   GtkWidget *child=gtk_widget_get_first_child(widget);
   if (child && gtk_widget_should_layout(child))
-    gtk_widget_measure(child,orientation,forSize,NULL,natural,NULL,NULL);
+    gtk_widget_measure(child,orientation,forSize,
+      GTK4NativeAutoLayoutIsNative()?minimum:NULL,natural,NULL,NULL);
 }
 static void slotAllocate(GtkWidget *widget,int width,int height,int baseline)
 {
@@ -1608,7 +1670,7 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
     BOOL stack=g_object_get_data(G_OBJECT(widget),"appkit-native-stack")!=NULL;
     BOOL stackView=g_object_get_data(G_OBJECT(widget),"appkit-stack-view")!=NULL;
     CGFloat previousEnd=0;
-    if (customView(view) && !stack && !stackView) gtk_widget_set_layout_manager(widget,gtk_constraint_layout_new());
+    if (customView(view) && !stack && !stackView) gtk_widget_set_layout_manager(widget,GTK4NativeAutoLayoutNew());
     for (NSView *child in GTK4NativeChildrenForView(view)) {
       GtkWidget *nativeChild = [self build:child];
       if (!nativeChild) { g_object_ref_sink(widget); g_object_unref(widget); return NULL; }
@@ -1651,7 +1713,10 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
         gtk_box_append(GTK_BOX(widget),nativeChild);
       } else gtk_widget_set_parent(nativeChild, widget);
     }
-    if(!stack && !stackView) [self configureNativeLayout:view];
+    if(!stack && !stackView) {
+      if(springsContainer(view,widget)) [self configureSpringsLayout:view];
+      else [self configureNativeLayout:view];
+    }
   }
   if([view isKindOfClass:[NSTableCellView class]]) {
     // GtkListView owns row sizing. Do not let constraint-layout measurement
@@ -1737,16 +1802,89 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
   }
   return outer;
 }
-// Whole native documents use GTK's own constraint solver. No shadow NSViews
-// or GNUstep layout engine participate in allocation or scrolling.
+// Compile a child's autoresizing mask: each edge is weight * container size
+// + constant, in native pixels, from the frames AppKit started with.
+- (void)springs:(GSSpringsChild *)springs forChild:(NSView *)child ofView:(NSView *)view
+{
+  GtkWidget *widget=[self widgetForView:child];
+  NSArray *input=layoutInput(child);
+  NSRect rect=[input[0] rectValue];
+  NSSize initialParentSize=[input[1] sizeValue];
+  springs->contained=!NSIsEmptyRect(rect) && NSMinX(rect)>=0 && NSMinY(rect)>=0
+    && NSMaxX(rect)<=initialParentSize.width && NSMaxY(rect)<=initialParentSize.height;
+  if (!view.isFlipped) rect.origin.y = initialParentSize.height - NSMaxY(rect);
+  CGFloat parentSize[]={initialParentSize.width,initialParentSize.height};
+  CGFloat positions[]={rect.origin.x,rect.origin.y},sizes[]={rect.size.width,rect.size.height};
+  NSUInteger mask=child.autoresizingMask;
+  BOOL flex[2][3]={{(mask&NSViewMinXMargin)!=0,(mask&NSViewWidthSizable)!=0,(mask&NSViewMaxXMargin)!=0},
+    {(mask&(view.isFlipped?NSViewMinYMargin:NSViewMaxYMargin))!=0,(mask&NSViewHeightSizable)!=0,
+     (mask&(view.isFlipped?NSViewMaxYMargin:NSViewMinYMargin))!=0}};
+  for(int axis=0;axis<2;axis++) {
+    CGFloat lengths[]={MAX(0,positions[axis]),MAX(0,sizes[axis]),MAX(0,parentSize[axis]-positions[axis]-sizes[axis])};
+    CGFloat total=0; int count=0;
+    for(int i=0;i<3;i++) if(flex[axis][i]) { total+=lengths[i]; count++; }
+    CGFloat size=sizes[axis];
+    if(!flex[axis][1] && nativeControlSize(child)) {
+      int minimum=0; gtk_widget_measure(widget,axis==0?GTK_ORIENTATION_HORIZONTAL:GTK_ORIENTATION_VERTICAL,-1,&minimum,NULL,NULL,NULL);
+      size=MAX(size,minimum/_scale);
+    }
+    for(int i=0;i<2;i++) {
+      CGFloat weight=flex[axis][i] ? (total>0?lengths[i]/total:1.0/MAX(1,count)) : 0;
+      // An unchanged frame in an unflipped source view is bottom anchored.
+      if(axis==1 && i==0 && !view.isFlipped && count==0) weight=1;
+      CGFloat constant=((i==0?positions[axis]-weight*(size-sizes[axis]):size)-parentSize[axis]*weight)*_scale;
+      if(i==0) { springs->positionWeight[axis]=weight; springs->positionConstant[axis]=constant; }
+      else { springs->sizeWeight[axis]=weight; springs->sizeConstant[axis]=constant; }
+    }
+  }
+}
+// Whether a container's children are placed by their autoresizing masks
+// alone, with no Auto Layout constraint or native-size guide between them.
+static BOOL springsContainer(NSView *view,GtkWidget *widget)
+{
+  if(!G_TYPE_CHECK_INSTANCE_TYPE(widget,gs_native_container_get_type())
+      || [view isKindOfClass:[NSTableCellView class]] || view.constraints.count) return NO;
+  for(NSView *child in view.subviews) {
+    if(!child.translatesAutoresizingMaskIntoConstraints) return NO;
+    for(NSLayoutConstraint *c in child.constraints) if(c.firstItem==child && !c.secondItem) return NO;
+    for(int axis=0;axis<2;axis++) {
+      NSLayoutConstraintOrientation orientation=axis==0?NSLayoutConstraintOrientationHorizontal:NSLayoutConstraintOrientationVertical;
+      if([child contentHuggingPriorityForOrientation:orientation]!=250
+          || [child contentCompressionResistancePriorityForOrientation:orientation]!=750) return NO;
+    }
+  }
+  return YES;
+}
+- (void)configureSpringsLayout:(NSView *)view
+{
+  GtkWidget *container=[self widgetForView:view];
+  gtk_widget_set_layout_manager(container,NULL);
+  NSSize natural=[layoutInput(view)[0] rectValue].size;
+  g_object_set_data(G_OBJECT(container),"appkit-natural-width",GINT_TO_POINTER(lround(natural.width*_scale)));
+  g_object_set_data(G_OBJECT(container),"appkit-natural-height",GINT_TO_POINTER(lround(natural.height*_scale)));
+  for(NSView *child in view.subviews) {
+    GtkWidget *widget=[self widgetForView:child];
+    if(!widget) continue;
+    GSSpringsChild *springs=g_new0(GSSpringsChild,1);
+    [self springs:springs forChild:child ofView:view];
+    g_object_set_data_full(G_OBJECT(widget),"appkit-springs",springs,g_free);
+  }
+}
+// Describes a container's Auto Layout constraints to its GTK layout manager
+// (see GTK4NativeAutoLayout.h). No shadow NSViews or GNUstep layout engine
+// participate in allocation or scrolling.
 - (void)configureNativeLayout:(NSView *)view
 {
-  GtkConstraintLayout *layout = GTK_CONSTRAINT_LAYOUT(gtk_widget_get_layout_manager([self widgetForView:view]));
+  GtkLayoutManager *layout = gtk_widget_get_layout_manager([self widgetForView:view]);
+  // The nib size is the layout's natural size, as for springs containers.
+  NSSize natural=[layoutInput(view)[0] rectValue].size;
+  g_object_set_data(G_OBJECT([self widgetForView:view]),"appkit-natural-width",GINT_TO_POINTER(lround(natural.width*_scale)));
+  g_object_set_data(G_OBJECT([self widgetForView:view]),"appkit-natural-height",GINT_TO_POINTER(lround(natural.height*_scale)));
   // Allocation uses a local origin of (0,0); measurement must solve in that
   // same coordinate system instead of letting container edges float.
-  gtk_constraint_layout_add_constraint(layout,gtk_constraint_new_constant(NULL,GTK_CONSTRAINT_ATTRIBUTE_LEFT,
+  GTK4NativeAutoLayoutAddConstraint(layout,gtk_constraint_new_constant(NULL,GTK_CONSTRAINT_ATTRIBUTE_LEFT,
     GTK_CONSTRAINT_RELATION_EQ,0,GTK_CONSTRAINT_STRENGTH_REQUIRED));
-  gtk_constraint_layout_add_constraint(layout,gtk_constraint_new_constant(NULL,GTK_CONSTRAINT_ATTRIBUTE_TOP,
+  GTK4NativeAutoLayoutAddConstraint(layout,gtk_constraint_new_constant(NULL,GTK_CONSTRAINT_ATTRIBUTE_TOP,
     GTK_CONSTRAINT_RELATION_EQ,0,GTK_CONSTRAINT_STRENGTH_REQUIRED));
   NSMutableArray *constraints = [NSMutableArray arrayWithArray:view.constraints];
 	/* Only rows laid out with frames need the legacy icon alignment fallback. */
@@ -1766,7 +1904,7 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
       GtkConstraintAttribute edges[]={GTK_CONSTRAINT_ATTRIBUTE_LEFT,GTK_CONSTRAINT_ATTRIBUTE_TOP,
         GTK_CONSTRAINT_ATTRIBUTE_RIGHT,GTK_CONSTRAINT_ATTRIBUTE_BOTTOM};
       for(int edge=0;edge<4;edge++)
-        gtk_constraint_layout_add_constraint(layout,gtk_constraint_new(widget,edges[edge],
+        GTK4NativeAutoLayoutAddConstraint(layout,gtk_constraint_new(widget,edges[edge],
           edge<2?GTK_CONSTRAINT_RELATION_GE:GTK_CONSTRAINT_RELATION_LE,
           NULL,edges[edge],1,0,GTK_CONSTRAINT_STRENGTH_REQUIRED));
     }
@@ -1816,48 +1954,29 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
         gtk_constraint_guide_set_max_size(guide,maximum,G_MAXINT);
       }
       gtk_constraint_guide_set_strength(guide,MAX(1,(int)MIN(hugging,resistance)*1000));
-      gtk_constraint_layout_add_guide(layout,guide);
+      GTK4NativeAutoLayoutAddGuide(layout,guide);
       g_object_set_data(G_OBJECT(widget),axis==0?"appkit-hugging-h":"appkit-hugging-v",guide);
-      gtk_constraint_layout_add_constraint(layout,gtk_constraint_new(widget,attr,GTK_CONSTRAINT_RELATION_EQ,
+      GTK4NativeAutoLayoutAddConstraint(layout,gtk_constraint_new(widget,attr,GTK_CONSTRAINT_RELATION_EQ,
         guide,attr,1,0,GTK_CONSTRAINT_STRENGTH_REQUIRED));
     }
     if (child.translatesAutoresizingMaskIntoConstraints) {
       BOOL centerIcon = child == frameBasedIcon
         && !(child.autoresizingMask & NSViewHeightSizable);
-      NSArray *input=layoutInput(child);
-      NSRect rect = [input[0] rectValue];
-      NSSize initialParentSize=[input[1] sizeValue];
-      if (!view.isFlipped) rect.origin.y = initialParentSize.height - NSMaxY(rect);
-      CGFloat parentSize[]={initialParentSize.width,initialParentSize.height};
-      CGFloat positions[]={rect.origin.x,rect.origin.y},sizes[]={rect.size.width,rect.size.height};
-      NSUInteger mask=child.autoresizingMask;
-      BOOL flex[2][3]={{(mask&NSViewMinXMargin)!=0,(mask&NSViewWidthSizable)!=0,(mask&NSViewMaxXMargin)!=0},
-        {(mask&(view.isFlipped?NSViewMinYMargin:NSViewMaxYMargin))!=0,(mask&NSViewHeightSizable)!=0,
-         (mask&(view.isFlipped?NSViewMaxYMargin:NSViewMinYMargin))!=0}};
+      GSSpringsChild springs; [self springs:&springs forChild:child ofView:view];
       GtkConstraintAttribute positionsAttr[]={GTK_CONSTRAINT_ATTRIBUTE_LEFT,GTK_CONSTRAINT_ATTRIBUTE_TOP};
       GtkConstraintAttribute sizesAttr[]={GTK_CONSTRAINT_ATTRIBUTE_WIDTH,GTK_CONSTRAINT_ATTRIBUTE_HEIGHT};
       for(int axis=0;axis<2;axis++) {
-        CGFloat lengths[]={MAX(0,positions[axis]),MAX(0,sizes[axis]),MAX(0,parentSize[axis]-positions[axis]-sizes[axis])};
-        CGFloat total=0; int count=0;
-        for(int i=0;i<3;i++) if(flex[axis][i]) { total+=lengths[i]; count++; }
-        CGFloat size=sizes[axis];
-        if(!flex[axis][1] && nativeControlSize(child)) {
-          int minimum=0; gtk_widget_measure(widget,axis==0?GTK_ORIENTATION_HORIZONTAL:GTK_ORIENTATION_VERTICAL,-1,&minimum,NULL,NULL,NULL);
-          size=MAX(size,minimum/_scale);
-        }
         for(int i=0;i<2;i++) {
           if (centerIcon && axis == 1 && i == 0) {
-            gtk_constraint_layout_add_constraint(layout,gtk_constraint_new(widget,GTK_CONSTRAINT_ATTRIBUTE_CENTER_Y,
+            GTK4NativeAutoLayoutAddConstraint(layout,gtk_constraint_new(widget,GTK_CONSTRAINT_ATTRIBUTE_CENTER_Y,
               GTK_CONSTRAINT_RELATION_EQ,NULL,GTK_CONSTRAINT_ATTRIBUTE_CENTER_Y,1,0,GTK_CONSTRAINT_STRENGTH_REQUIRED));
             continue;
           }
-          CGFloat weight=flex[axis][i] ? (total>0?lengths[i]/total:1.0/MAX(1,count)) : 0;
-          // An unchanged frame in an unflipped source view is bottom anchored.
-          if(axis==1 && i==0 && !view.isFlipped && count==0) weight=1;
-          CGFloat constant=(i==0?positions[axis]-weight*(size-sizes[axis]):size)-parentSize[axis]*weight;
-          gtk_constraint_layout_add_constraint(layout,gtk_constraint_new(widget,i==0?positionsAttr[axis]:sizesAttr[axis],
+          double weight=i==0?springs.positionWeight[axis]:springs.sizeWeight[axis];
+          double constant=i==0?springs.positionConstant[axis]:springs.sizeConstant[axis];
+          GTK4NativeAutoLayoutAddConstraint(layout,gtk_constraint_new(widget,i==0?positionsAttr[axis]:sizesAttr[axis],
             GTK_CONSTRAINT_RELATION_EQ,NULL,weight>0?sizesAttr[axis]:GTK_CONSTRAINT_ATTRIBUTE_NONE,
-            weight>0?weight:1,constant*_scale,GTK_CONSTRAINT_STRENGTH_REQUIRED));
+            weight>0?weight:1,constant,GTK_CONSTRAINT_STRENGTH_REQUIRED));
         }
       }
     }
@@ -1900,7 +2019,7 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
         relation=relation==GTK_CONSTRAINT_RELATION_GE?GTK_CONSTRAINT_RELATION_LE:GTK_CONSTRAINT_RELATION_GE;
       multiplier=1.0/multiplier;
     }
-    gtk_constraint_layout_add_constraint(layout,nativeConstraint(layout,first,firstAttr,relation,
+    GTK4NativeAutoLayoutAddConstraint(layout,nativeConstraint(layout,first,firstAttr,relation,
       second,secondAttr,multiplier,constant,strength));
   }
 }

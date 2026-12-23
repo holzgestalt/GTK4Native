@@ -1,5 +1,10 @@
 #import <AppKit/AppKit.h>
 #import "GTK4NativeView.h"
+/* GTK solves the constraints: in the theme's own layout manager, or in
+   GtkConstraintLayout where libs-gui's solver is unavailable. */
+static gboolean GTK4NativeIsSolverLayout(GtkLayoutManager *layout)
+{ return layout && (GTK_IS_CONSTRAINT_LAYOUT(layout) || !g_strcmp0(G_OBJECT_TYPE_NAME(layout),"GTK4NativeAutoLayout")); }
+
 
 @interface ViewTest : NSObject
 {
@@ -96,7 +101,7 @@ int main(void)
   GTK4NativeView *bridge = [[GTK4NativeView alloc] initWithView:root scale:1];
   NSCAssert(bridge != nil, @"a compound AppKit hierarchy must translate");
   GtkWidget *native = bridge.widget;
-  NSCAssert(GTK_IS_CONSTRAINT_LAYOUT(gtk_widget_get_layout_manager(native)), @"GTK owns compound-view constraints");
+  NSCAssert(GTK4NativeIsSolverLayout(gtk_widget_get_layout_manager(native)), @"GTK owns compound-view constraints");
   GtkWidget *window = gtk_window_new(); g_object_ref_sink(window);
   gtk_window_set_default_size(GTK_WINDOW(window),460,90);
   gtk_window_set_child(GTK_WINDOW(window),native);
@@ -243,7 +248,7 @@ int main(void)
     [flexBody.bottomAnchor constraintEqualToAnchor:constrained.bottomAnchor]
   ]];
   GTK4NativeView *constrainedBridge=[[GTK4NativeView alloc] initWithView:constrained scale:1];
-  NSCAssert(GTK_IS_CONSTRAINT_LAYOUT(gtk_widget_get_layout_manager(constrainedBridge.widget)),
+  NSCAssert(GTK4NativeIsSolverLayout(gtk_widget_get_layout_manager(constrainedBridge.widget)),
     @"linear frames without springs retain the explicit constraints");
   gtk_window_set_child(GTK_WINDOW(window),constrainedBridge.widget);
   gtk_window_set_default_size(GTK_WINDOW(window),420,280); pump();

@@ -488,7 +488,14 @@ There are no per-control X windows or moving holes within a complete native scen
 Custom views can still supply gtk4NativeWidget to provide their own GTK rendering.
 
 Filling containers and unambiguous linear springs/struts arrangements of ordinary
-NSViews use GtkBox. Constraint-only forms and table rows retain GtkConstraintLayout.
+NSViews use GtkBox, and so do stack views. Containers whose children only use
+autoresizing masks place them directly: each edge is a linear function of the
+container's size. Constraint-only forms and table rows describe their layout with
+GTK constraints and guides, which the theme's own layout manager solves from
+scratch with libs-gui's Cassowary solver, ordering priorities as AppKit does.
+GtkConstraintLayout in GTK 4.18 keeps stale layouts and growing minimum sizes
+once a soft constraint has been removed. Without libs-gui's solver, or with
+`GTK4_NATIVE_GTK_CONSTRAINT_LAYOUT=1`, the theme uses GtkConstraintLayout.
 Initial frames determine stack order; no application marker classes or
 provider-specific selectors are needed. AppKit frame
 springs/struts become native equations, intrinsic preferences use GTK constraint
@@ -499,7 +506,8 @@ conversion and API calls. GTK measure, allocation and snapshot callbacks never
 run AppKit layout or set source frames.
 Initial springs/struts are preserved across scene replacement and reparenting;
 partially reflected source geometry never becomes a new layout template.
-The previous shadow NSViews and GNUstep solver have been removed from this path.
+The previous shadow NSViews have been removed from this path; GNUstep's solver
+only solves the GTK description.
 
 AppKit's generic GSNativeView peer API has no GTK or theme dependency. It routes
 invalidation straight to a registered peer, suppresses duplicate backing-store

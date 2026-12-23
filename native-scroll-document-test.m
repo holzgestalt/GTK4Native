@@ -7,6 +7,11 @@
 #include <X11/Xutil.h>
 #include <X11/extensions/shape.h>
 #include <dlfcn.h>
+/* GTK solves the constraints: in the theme's own layout manager, or in
+   GtkConstraintLayout where libs-gui's solver is unavailable. */
+static gboolean GTK4NativeIsSolverLayout(GtkLayoutManager *layout)
+{ return layout && (GTK_IS_CONSTRAINT_LAYOUT(layout) || !g_strcmp0(G_OBJECT_TYPE_NAME(layout),"GTK4NativeAutoLayout")); }
+
 #define CHECK(c,m) NSCAssert((c),(m))
 @interface NativeDocument : NSView
 @end
@@ -90,7 +95,7 @@ int main(void)
   GtkWidget *child=[host->_nativeControls widgetForView:first];
   CHECK(GTK_IS_SCROLLED_WINDOW(native) && GTK_IS_BUTTON(child),@"whole document uses a real GTK scrolled window");
   GtkWidget *root=gtk_widget_get_parent(child);
-  CHECK(GTK_IS_CONSTRAINT_LAYOUT(gtk_widget_get_layout_manager(root)),@"GTK owns the document constraint solver");
+  CHECK(GTK4NativeIsSolverLayout(gtk_widget_get_layout_manager(root)),@"GTK owns the document constraint solver");
   CHECK(host->_nativeRegions.count==1,@"one stable viewport cutout replaces per-control cutouts");
   GtkAdjustment *v=gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(native));
   graphene_rect_t original=bounds(child,native);
