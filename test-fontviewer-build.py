@@ -16,7 +16,7 @@ subprocess.run([sys.executable, str(engine), '--project', str(project), '--theme
 spec = importlib.util.spec_from_file_location('pbx_build', engine)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-build = module.Build(argparse.Namespace(project=project, target=None, configuration='Debug', build_dir=None, theme='GTK4Native'))
+build = module.Build(argparse.Namespace(project=project, target=None, configuration='Debug', build_dir=None, theme='GTK4Native', target_reference=None, action='build', describe=False))
 objects = []
 for p, r in build.ordered:
     objects += build.compile_target(p, r, build.build_dir / 'Headers')
@@ -34,8 +34,11 @@ bundle.mkdir(exist_ok=True)
 resources = bundle / 'Resources'
 if resources.is_symlink(): resources.unlink()
 elif resources.exists(): shutil.rmtree(resources)
-resources.symlink_to(build.executable().parent / 'Resources')
+resources.symlink_to(build.product_path(*build.ordered[-1]).parent / 'Resources')
 libs = shlex.split(module.output(['pkg-config', '--libs', 'gnustep-theme-GTK4Native']))
 libs += shlex.split(module.output(['gnustep-config', '--gui-libs']))
 libs += build.sdk.link_flags()
+sdk_library = build.build_dir / 'libProjectCenterSDK.so'
+if sdk_library.exists():  # The engine links the adapters separately for apps with frameworks.
+    libs += [str(sdk_library), '-Wl,-rpath,' + str(build.build_dir)]
 subprocess.run(['clang++', *map(str, objects), str(obj), '-o', str(bundle / 'FontTableViewer'), *libs], check=True)
