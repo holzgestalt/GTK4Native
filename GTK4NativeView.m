@@ -198,7 +198,7 @@ static double nativeBaselineOffset(GtkWidget *widget, GtkConstraintAttribute *an
   // GtkEntry and editable combo boxes center their GtkText child, but do
   // not expose its baseline on the outer widget.
   GtkWidget *entry = GTK_IS_COMBO_BOX(widget) ? gtk_combo_box_get_child(GTK_COMBO_BOX(widget)) : widget;
-  if (GTK_IS_ENTRY(entry)) {
+  if (GTK_IS_ENTRY(entry) || GTK_IS_SEARCH_ENTRY(entry)) {
     GtkEditable *text = gtk_editable_get_delegate(GTK_EDITABLE(entry));
     if (GTK_IS_TEXT(text)) {
       int textHeight = 0;
@@ -282,8 +282,10 @@ static NSArray *linearSubviews(NSView *view,GtkOrientation *orientation)
   }
   return nil;
 }
+static BOOL nativeStackView(NSView *view);
 NSArray *GTK4NativeChildrenForView(NSView *view)
 {
+  if(nativeStackView(view)) return [(NSStackView *)view arrangedSubviews];
   NSArray *linear=linearSubviews(view,NULL);
   if(linear) return linear;
   if([view isKindOfClass:[NSTabView class]]) {
@@ -298,9 +300,51 @@ NSArray *GTK4NativeChildrenForView(NSView *view)
   }
   return view.subviews;
 }
+/* A stack view arranges its views itself, so it becomes a GtkBox: one that
+   draws and handles nothing of its own, and whose subviews are all arranged
+   (gravity areas keep their containers). */
+static BOOL nativeStackView(NSView *view)
+{
+  if (![view isKindOfClass:[NSStackView class]]
+      || class_getMethodImplementation(view.class,@selector(drawRect:))
+         != class_getMethodImplementation([NSStackView class],@selector(drawRect:))
+      || class_getMethodImplementation(view.class,@selector(mouseDown:))
+         != class_getMethodImplementation([NSStackView class],@selector(mouseDown:))) return NO;
+  NSArray *arranged=[(NSStackView *)view arrangedSubviews];
+  if (arranged.count!=view.subviews.count) return NO;
+  for (NSView *child in view.subviews) if (![arranged containsObject:child]) return NO;
+  return YES;
+}
+/* The constraints gui's stack view makes to arrange its views. GtkBox
+   arranges them instead, so they stay out of the GTK layout. */
+static NSArray *stackArrangingConstraints(NSView *view)
+{
+  if (![view isKindOfClass:[NSStackView class]]) return nil;
+  @try { return [view valueForKey:@"_stackConstraints"]; }
+  @catch (NSException *e) { return nil; }
+}
+static GtkAlign stackCrossAlign(NSStackView *stack)
+{
+  NSLayoutAttribute alignment=stack.alignment;
+  if (stack.orientation==NSUserInterfaceLayoutOrientationHorizontal) {
+    if (alignment==NSLayoutAttributeTop) return GTK_ALIGN_START;
+    if (alignment==NSLayoutAttributeBottom) return GTK_ALIGN_END;
+    if (alignment==NSLayoutAttributeHeight) return GTK_ALIGN_FILL;
+#if GTK_CHECK_VERSION(4,12,0)
+    if (alignment==NSLayoutAttributeFirstBaseline || alignment==NSLayoutAttributeLastBaseline
+        || alignment==NSLayoutAttributeBaseline) return GTK_ALIGN_BASELINE_CENTER;
+#endif
+    return GTK_ALIGN_CENTER;
+  }
+  if (alignment==NSLayoutAttributeLeading || alignment==NSLayoutAttributeLeft) return GTK_ALIGN_START;
+  if (alignment==NSLayoutAttributeTrailing || alignment==NSLayoutAttributeRight) return GTK_ALIGN_END;
+  if (alignment==NSLayoutAttributeWidth) return GTK_ALIGN_FILL;
+  return GTK_ALIGN_CENTER;
+}
 static BOOL containerView(NSView *view)
 {
   if ([view respondsToSelector:@selector(gtk4NativeWidget)]) return NO;
+  if (nativeStackView(view)) return YES;
   if (compatibilityView(view,@"GSWhiteView")) return YES;
   // AppKit's visual effect view draws nothing itself.
   return [view class] == [NSView class] || [view class] == [NSTableCellView class]
@@ -321,6 +365,7 @@ static BOOL customView(NSView *view)
     : [view isKindOfClass:[NSSlider class]] ? [NSSlider class]
     : [view isKindOfClass:[NSProgressIndicator class]] ? [NSProgressIndicator class]
     : [view isKindOfClass:[NSButton class]] ? [NSButton class]
+    : [view isKindOfClass:[NSSearchField class]] ? [NSSearchField class]
     : [view isKindOfClass:[NSTextField class]] ? [NSTextField class]
     : [view isKindOfClass:[NSImageView class]] ? [NSImageView class]
     : [view isKindOfClass:[NSSwitch class]] ? [NSSwitch class]
@@ -357,7 +402,9 @@ static void splitPositionChanged(GObject *paned,GParamSpec *spec,gpointer bridge
 @interface GTK4NativeView (Private)
 - (GtkWidget *)build:(NSView *)view;
 - (void)configureNativeLayout:(NSView *)view;
+- (GtkWidget *)arrangeStackChild:(NSView *)child widget:(GtkWidget *)nativeChild inStack:(NSStackView *)stack;
 - (void)entryChanged:(GtkWidget *)widget;
+- (void)showSearchMenuForEntry:(GtkWidget *)entry;
 - (void)scrollChanged:(GtkWidget *)widget;
 - (void)activate:(GtkWidget *)widget;
 - (void)sliderChanged:(GtkWidget *)widget;
@@ -374,6 +421,36 @@ static void splitPositionChanged(GObject *paned,GParamSpec *spec,gpointer bridge
 - (void)reflectNativeGeometry;
 @end
 static void entryChanged(GtkEditable *editable, gpointer bridge) { [(GTK4NativeView *)bridge entryChanged:GTK_WIDGET(editable)]; }
+/* GtkSearchEntry reports an emptied text at once, also between the steps
+   of a replaced text (typing over a selection). An empty search waits one
+   idle step and counts only if the text is still empty then, so replacing
+   a search does not end it. */
+static gboolean searchEmptied(gpointer entry)
+{
+  // The source ends by returning; it must not also be removed.
+  g_object_steal_data(G_OBJECT(entry),"appkit-search-idle");
+  GTK4NativeView *bridge=g_object_get_data(G_OBJECT(entry),"appkit-bridge");
+  if (bridge && !*gtk_editable_get_text(GTK_EDITABLE(entry))) [bridge entryChanged:GTK_WIDGET(entry)];
+  return G_SOURCE_REMOVE;
+}
+static void searchIdleRemove(gpointer source) { g_source_remove(GPOINTER_TO_UINT(source)); }
+static void searchChanged(GtkEditable *entry, gpointer bridge)
+{
+  if (*gtk_editable_get_text(entry)) {
+    g_object_set_data(G_OBJECT(entry),"appkit-search-idle",NULL);
+    [(GTK4NativeView *)bridge entryChanged:GTK_WIDGET(entry)];
+  } else if (!g_object_get_data(G_OBJECT(entry),"appkit-search-idle")) {
+    guint source=g_idle_add_full(G_PRIORITY_DEFAULT_IDLE,searchEmptied,entry,NULL);
+    g_object_set_data_full(G_OBJECT(entry),"appkit-search-idle",GUINT_TO_POINTER(source),searchIdleRemove);
+  }
+}
+// Escape in a search entry clears the search, as in AppKit.
+static void searchStopped(GtkSearchEntry *entry, gpointer bridge) { gtk_editable_set_text(GTK_EDITABLE(entry),""); }
+static void searchIconReleased(GtkEntry *entry, GtkEntryIconPosition icon, gpointer bridge)
+{
+  if (icon == GTK_ENTRY_ICON_SECONDARY) { gtk_editable_set_text(GTK_EDITABLE(entry),""); return; }
+  [(GTK4NativeView *)bridge showSearchMenuForEntry:GTK_WIDGET(entry)];
+}
 static void entryFocusLeft(GtkEventControllerFocus *controller,gpointer data)
 {
   GtkWidget *entry=gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(controller));
@@ -564,7 +641,9 @@ static void entryFont(GtkWidget *entry,NSFont *font,CGFloat scale,GtkWidget *com
     pango_font_description_set_absolute_size(description,font.pointSize*scale*PANGO_SCALE);
     pango_attr_list_insert(attributes,pango_attr_font_desc_new(description));
   }
-  gtk_entry_set_attributes(GTK_ENTRY(entry),attributes);
+  if(GTK_IS_ENTRY(entry)) gtk_entry_set_attributes(GTK_ENTRY(entry),attributes);
+  else if(GTK_IS_TEXT(gtk_editable_get_delegate(GTK_EDITABLE(entry))))
+    gtk_text_set_attributes(GTK_TEXT(gtk_editable_get_delegate(GTK_EDITABLE(entry))),attributes);
   pango_attr_list_unref(attributes);
   if(combo) {
     GList *cells=gtk_cell_layout_get_cells(GTK_CELL_LAYOUT(combo));
@@ -774,8 +853,10 @@ static void documentStructureInternal(NSView *view,NSMutableArray *signature,BOO
   [signature addObject:@[[NSValue valueWithPointer:view],[NSValue valueWithRect:root?NSZeroRect:frame],
     @(view.isFlipped),@(view.translatesAutoresizingMaskIntoConstraints),@(root?0:view.autoresizingMask)]];
   [signature addObject:structure(view)];
+  NSArray *arranging=stackArrangingConstraints(view);
   for(NSLayoutConstraint *c in view.constraints)
-    [signature addObject:@[[NSValue valueWithPointer:c],@(c.constant),@(c.priority)]];
+    if(![arranging containsObject:c])
+      [signature addObject:@[[NSValue valueWithPointer:c],@(c.constant),@(c.priority)]];
   if([view isKindOfClass:[NSScrollView class]]) {
     NSScrollView *scroll=(id)view;
     [signature addObject:@[@(scroll.hasHorizontalScroller),@(scroll.hasVerticalScroller),@(scroll.borderType),
@@ -809,6 +890,16 @@ static NSArray *structure(NSView *view)
     return items;
   }
   if([view isKindOfClass:[NSBox class]]) return @[@([(NSBox *)view boxType]),@([(NSBox *)view borderType])];
+  if([view isKindOfClass:[NSStackView class]]) {
+    NSStackView *stack=(id)view; NSEdgeInsets insets=stack.edgeInsets;
+    NSMutableArray *items=[NSMutableArray arrayWithObjects:@(stack.orientation),@(stack.alignment),
+      @(stack.distribution),@(stack.spacing),@(insets.top),@(insets.left),@(insets.bottom),@(insets.right),nil];
+    for(NSView *child in stack.arrangedSubviews) [items addObject:@([stack customSpacingAfterView:child])];
+    return items;
+  }
+  if ([view isKindOfClass:[NSSearchField class]])
+    return @[@([(NSSearchFieldCell *)[(NSSearchField *)view cell] searchMenuTemplate]!=nil),
+      @([(NSSearchFieldCell *)[(NSSearchField *)view cell] sendsSearchStringImmediately])];
   if ([view isKindOfClass:[NSStepper class]]) return @[@([(NSStepper *)view gtk4NativeUsesSpinButton])];
   if ([view isKindOfClass:[NSProgressIndicator class]])
     return @[@([(NSProgressIndicator *)view style]==NSProgressIndicatorSpinningStyle && [(NSProgressIndicator *)view isIndeterminate])];
@@ -865,6 +956,44 @@ static void gs_split_pane_slot_class_init(GSSplitPaneSlotClass *cls)
   GTK_WIDGET_CLASS(cls)->size_allocate=slotAllocate;
 }
 static void gs_split_pane_slot_init(GSSplitPaneSlot *slot) {}
+
+/* An arranged view with a required width or height. GtkBox gives a child
+   its natural size, which can only grow from a size request, so a slot
+   reports the required size as both and follows its view's visibility:
+   a hidden view still leaves the box. */
+typedef struct { GtkWidget parent; int fixed[2]; } GSStackSlot;
+typedef struct { GtkWidgetClass parent; } GSStackSlotClass;
+G_DEFINE_TYPE(GSStackSlot, gs_stack_slot, GTK_TYPE_WIDGET)
+static void stackSlotMeasure(GtkWidget *widget,GtkOrientation orientation,int forSize,
+  int *minimum,int *natural,int *minimumBaseline,int *naturalBaseline)
+{
+  GtkWidget *child=gtk_widget_get_first_child(widget);
+  int fixed=((GSStackSlot *)widget)->fixed[orientation==GTK_ORIENTATION_HORIZONTAL?0:1];
+  *minimum=0; *natural=0;
+  if (child && gtk_widget_should_layout(child))
+    gtk_widget_measure(child,orientation,forSize,minimum,natural,NULL,NULL);
+  if (fixed>=0) { *minimum=MAX(*minimum,fixed); *natural=*minimum; }
+}
+static void stackSlotAllocate(GtkWidget *widget,int width,int height,int baseline)
+{
+  GtkWidget *child=gtk_widget_get_first_child(widget);
+  if (child && gtk_widget_should_layout(child)) gtk_widget_allocate(child,width,height,baseline,NULL);
+}
+static void stackSlotDispose(GObject *object)
+{
+  GtkWidget *child;
+  while ((child=gtk_widget_get_first_child(GTK_WIDGET(object)))) gtk_widget_unparent(child);
+  G_OBJECT_CLASS(gs_stack_slot_parent_class)->dispose(object);
+}
+static void gs_stack_slot_class_init(GSStackSlotClass *cls)
+{
+  G_OBJECT_CLASS(cls)->dispose=stackSlotDispose;
+  GTK_WIDGET_CLASS(cls)->measure=stackSlotMeasure;
+  GTK_WIDGET_CLASS(cls)->size_allocate=stackSlotAllocate;
+}
+static void gs_stack_slot_init(GSStackSlot *slot) { slot->fixed[0]=slot->fixed[1]=-1; }
+static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
+{ gtk_widget_set_visible(GTK_WIDGET(slot),gtk_widget_get_visible(GTK_WIDGET(child))); }
 
 // A stable GTK slot separates a split pane's content lifetime from its
 // siblings. Replacing content only tears down that pane's adapter.
@@ -933,6 +1062,7 @@ static void gs_split_pane_slot_init(GSSplitPaneSlot *slot) {}
     : [view isKindOfClass:[NSStepper class]] ? [NSStepper class]
     : [view isKindOfClass:[NSSlider class]] ? [NSSlider class]
     : [view isKindOfClass:[NSProgressIndicator class]] ? [NSProgressIndicator class]
+    : [view isKindOfClass:[NSSearchField class]] ? [NSSearchField class]
     : [view isKindOfClass:[NSTextField class]] ? [NSTextField class]
     : [view isKindOfClass:[NSImageView class]] ? [NSImageView class]
     : [view isKindOfClass:[NSPopUpButton class]] ? [NSPopUpButton class]
@@ -1221,6 +1351,19 @@ static void gs_split_pane_slot_init(GSSplitPaneSlot *slot) {}
     gtk_widget_add_controller(widget,GTK_EVENT_CONTROLLER(click));
     [self synchronizeTabBar:(GSTabBar *)view widget:widget];
   }
+  else if (nativeStackView(view)) {
+    NSStackView *stack=(id)view;
+    NSEdgeInsets insets=stack.edgeInsets;
+    widget=gtk_box_new(stack.orientation==NSUserInterfaceLayoutOrientationHorizontal
+      ?GTK_ORIENTATION_HORIZONTAL:GTK_ORIENTATION_VERTICAL,MAX(0,lround(stack.spacing*_scale)));
+    gtk_box_set_homogeneous(GTK_BOX(widget),stack.distribution==NSStackViewDistributionFillEqually);
+    // The parent allocates the stack view's frame; the insets lie inside it.
+    gtk_widget_set_margin_top(widget,MAX(0,lround(insets.top*_scale)));
+    gtk_widget_set_margin_bottom(widget,MAX(0,lround(insets.bottom*_scale)));
+    gtk_widget_set_margin_start(widget,MAX(0,lround(insets.left*_scale)));
+    gtk_widget_set_margin_end(widget,MAX(0,lround(insets.right*_scale)));
+    g_object_set_data(G_OBJECT(widget),"appkit-stack-view",GINT_TO_POINTER(1));
+  }
   else if (customView(view) || drawingLeaf(view)) widget=GTK4NativeCustomViewNew(view,_scale);
   else if ([view isKindOfClass:[NSComboBox class]]) {
     widget=gtk_combo_box_text_new_with_entry();
@@ -1272,6 +1415,51 @@ static void gs_split_pane_slot_init(GSSplitPaneSlot *slot) {}
   } else if ([view isKindOfClass:[NSProgressIndicator class]]) {
     NSProgressIndicator *progress=(id)view;
     widget=progress.style==NSProgressIndicatorSpinningStyle && progress.isIndeterminate?gtk_spinner_new():gtk_progress_bar_new();
+  }
+  else if ([view isKindOfClass:[NSSearchField class]] && [(NSTextField *)view isEditable]) {
+    // A search field with a search menu needs an icon to open it, as in the
+    // toolbar; GtkSearchEntry has no such icon.
+    NSSearchFieldCell *cell=[(NSSearchField *)view cell];
+    if ([cell searchMenuTemplate]) {
+      widget=gtk_entry_new();
+      gtk_widget_add_css_class(widget,"search");
+      gtk_entry_set_icon_from_icon_name(GTK_ENTRY(widget),GTK_ENTRY_ICON_PRIMARY,"system-search-symbolic");
+      gtk_entry_set_icon_activatable(GTK_ENTRY(widget),GTK_ENTRY_ICON_PRIMARY,TRUE);
+      gtk_entry_set_icon_tooltip_text(GTK_ENTRY(widget),GTK_ENTRY_ICON_PRIMARY,
+        [NSLocalizedString(@"Search Options", @"Search field menu") UTF8String]);
+      gtk_entry_set_icon_from_icon_name(GTK_ENTRY(widget),GTK_ENTRY_ICON_SECONDARY,"edit-clear-symbolic");
+      gtk_entry_set_icon_activatable(GTK_ENTRY(widget),GTK_ENTRY_ICON_SECONDARY,TRUE);
+      gtk_entry_set_icon_tooltip_text(GTK_ENTRY(widget),GTK_ENTRY_ICON_SECONDARY,
+        [NSLocalizedString(@"Clear Search", @"Search field clear button") UTF8String]);
+      if ([cell placeholderString]) gtk_entry_set_placeholder_text(GTK_ENTRY(widget),[[cell placeholderString] UTF8String]);
+      g_signal_connect(widget,"icon-release",G_CALLBACK(searchIconReleased),self);
+      g_signal_connect(widget,"changed",G_CALLBACK(searchChanged),self);
+    } else {
+      widget=gtk_search_entry_new();
+#if GTK_CHECK_VERSION(4,10,0)
+      if ([cell placeholderString]) gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(widget),[[cell placeholderString] UTF8String]);
+#endif
+      // GtkSearchEntry waits for a pause in typing, as an AppKit search
+      // field does unless it sends its search string immediately. Its
+      // delay also merges the steps of a replaced text, where "changed"
+      // comes for the empty text in between too; a delay of 0 would not,
+      // so "immediately" is 1 ms.
+#if GTK_CHECK_VERSION(4,8,0)
+      if ([cell sendsSearchStringImmediately]) gtk_search_entry_set_search_delay(GTK_SEARCH_ENTRY(widget),1);
+#endif
+      g_signal_connect(widget,"search-changed",G_CALLBACK(searchChanged),self);
+      g_signal_connect(widget,"stop-search",G_CALLBACK(searchStopped),self);
+    }
+    gtk_editable_set_text(GTK_EDITABLE(widget),[[(NSTextField *)view stringValue] UTF8String] ?: "");
+    // The field's own text is no search; only a change of it is.
+    g_object_set_data_full(G_OBJECT(widget),"appkit-searched-text",[[(NSTextField *)view stringValue] ?: @"" copy],releaseObject);
+    g_object_set_data_full(G_OBJECT(widget),"appkit-searching",[@([[(NSTextField *)view stringValue] length]>0) retain],releaseObject);
+    compactControl(widget,_scale,24);
+    entryFont(widget,[(NSTextField *)view font],_scale,NULL);
+    g_signal_connect(widget,"activate",G_CALLBACK(activated),self);
+    GtkEventController *focus=gtk_event_controller_focus_new();
+    g_signal_connect(focus,"leave",G_CALLBACK(entryFocusLeft),NULL);
+    gtk_widget_add_controller(widget,focus);
   }
   else if ([view isKindOfClass:[NSTextField class]]) {
     NSTextField *field = (id)view;
@@ -1418,12 +1606,15 @@ static void gs_split_pane_slot_init(GSSplitPaneSlot *slot) {}
   g_object_set_data(G_OBJECT(widget),"appkit-bridge",self);
   if (layoutContainer(view) && ![view isKindOfClass:[NSSplitView class]] && !drawingLeaf(view)) {
     BOOL stack=g_object_get_data(G_OBJECT(widget),"appkit-native-stack")!=NULL;
+    BOOL stackView=g_object_get_data(G_OBJECT(widget),"appkit-stack-view")!=NULL;
     CGFloat previousEnd=0;
-    if (customView(view) && !stack) gtk_widget_set_layout_manager(widget,gtk_constraint_layout_new());
+    if (customView(view) && !stack && !stackView) gtk_widget_set_layout_manager(widget,gtk_constraint_layout_new());
     for (NSView *child in GTK4NativeChildrenForView(view)) {
       GtkWidget *nativeChild = [self build:child];
       if (!nativeChild) { g_object_ref_sink(widget); g_object_unref(widget); return NULL; }
-      if(stack) {
+      if(stackView) {
+        gtk_box_append(GTK_BOX(widget),[self arrangeStackChild:child widget:nativeChild inStack:(NSStackView *)view]);
+      } else if(stack) {
         BOOL vertical=gtk_orientable_get_orientation(GTK_ORIENTABLE(widget))==GTK_ORIENTATION_VERTICAL;
         gtk_widget_set_hexpand(nativeChild,(child.autoresizingMask&NSViewWidthSizable)!=0);
         gtk_widget_set_vexpand(nativeChild,(child.autoresizingMask&NSViewHeightSizable)!=0);
@@ -1460,7 +1651,7 @@ static void gs_split_pane_slot_init(GSSplitPaneSlot *slot) {}
         gtk_box_append(GTK_BOX(widget),nativeChild);
       } else gtk_widget_set_parent(nativeChild, widget);
     }
-    if(!stack) [self configureNativeLayout:view];
+    if(!stack && !stackView) [self configureNativeLayout:view];
   }
   if([view isKindOfClass:[NSTableCellView class]]) {
     // GtkListView owns row sizing. Do not let constraint-layout measurement
@@ -1474,6 +1665,77 @@ static void gs_split_pane_slot_init(GSSplitPaneSlot *slot) {}
     widget=viewport;
   }
   return widget;
+}
+/* Places one arranged view in a stack view's GtkBox, as AppKit's stack view
+   would: aligned across the stack, at its own size along it. With a fill
+   distribution, the views that hug least take the room left; a custom
+   spacing after a view adds to the box's spacing. Hidden views leave the
+   box, as GtkBox skips invisible children. Returns the widget to append:
+   the view's own, or a slot holding it at a required size. */
+- (GtkWidget *)arrangeStackChild:(NSView *)child widget:(GtkWidget *)nativeChild inStack:(NSStackView *)stack
+{
+  BOOL horizontal=stack.orientation==NSUserInterfaceLayoutOrientationHorizontal;
+  NSLayoutConstraintOrientation axis=horizontal?NSLayoutConstraintOrientationHorizontal:NSLayoutConstraintOrientationVertical;
+  NSStackViewDistribution distribution=stack.distribution;
+  BOOL expands=NO;
+  if (distribution==NSStackViewDistributionFillEqually || distribution==NSStackViewDistributionFillProportionally)
+    expands=YES;
+  else if (distribution==NSStackViewDistributionFill) {
+    NSLayoutPriority least=NSLayoutPriorityRequired,most=0;
+    for (NSView *other in stack.arrangedSubviews) {
+      NSLayoutPriority hugging=[other contentHuggingPriorityForOrientation:axis];
+      least=MIN(least,hugging); most=MAX(most,hugging);
+    }
+    expands=least<most && [child contentHuggingPriorityForOrientation:axis]==least;
+  }
+
+  // Required sizes, and the frame for a view without an intrinsic size.
+  int fixed[2]={-1,-1};
+  for (NSLayoutConstraint *constraint in child.constraints)
+    if (constraint.firstItem==child && !constraint.secondItem && constraint.priority>=1000
+        && constraint.relation==NSLayoutRelationEqual) {
+      if (constraint.firstAttribute==NSLayoutAttributeWidth) fixed[0]=MAX(0,lround(constraint.constant*_scale));
+      if (constraint.firstAttribute==NSLayoutAttributeHeight) fixed[1]=MAX(0,lround(constraint.constant*_scale));
+    }
+  int minimumWidth,minimumHeight;
+  gtk_widget_get_size_request(nativeChild,&minimumWidth,&minimumHeight);
+  for (NSLayoutConstraint *constraint in child.constraints)
+    if (constraint.firstItem==child && !constraint.secondItem && constraint.priority>=1000
+        && constraint.relation==NSLayoutRelationGreaterThanOrEqual) {
+      if (constraint.firstAttribute==NSLayoutAttributeWidth) minimumWidth=MAX(minimumWidth,lround(constraint.constant*_scale));
+      if (constraint.firstAttribute==NSLayoutAttributeHeight) minimumHeight=MAX(minimumHeight,lround(constraint.constant*_scale));
+    }
+  NSSize intrinsic=[child intrinsicContentSize];
+  NSRect initial=[layoutInput(child)[0] rectValue];
+  if (fixed[0]<0 && intrinsic.width==NSViewNoIntrinsicMetric && !nativeControlSize(child))
+    minimumWidth=MAX(minimumWidth,lround(NSWidth(initial)*_scale));
+  if (fixed[1]<0 && intrinsic.height==NSViewNoIntrinsicMetric && !nativeControlSize(child))
+    minimumHeight=MAX(minimumHeight,lround(NSHeight(initial)*_scale));
+  gtk_widget_set_size_request(nativeChild,minimumWidth,minimumHeight);
+
+  GtkWidget *outer=nativeChild;
+  if (fixed[0]>=0 || fixed[1]>=0) {
+    outer=g_object_new(gs_stack_slot_get_type(),NULL);
+    ((GSStackSlot *)outer)->fixed[0]=fixed[0]; ((GSStackSlot *)outer)->fixed[1]=fixed[1];
+    gtk_widget_set_parent(nativeChild,outer);
+    gtk_widget_set_visible(outer,gtk_widget_get_visible(nativeChild));
+    g_signal_connect_object(nativeChild,"notify::visible",G_CALLBACK(stackSlotChildVisible),outer,0);
+  }
+
+  // Set both explicitly: GTK would otherwise take expansion from descendants.
+  gtk_widget_set_hexpand(outer,horizontal && expands);
+  gtk_widget_set_vexpand(outer,!horizontal && expands);
+  GtkAlign cross=stackCrossAlign(stack);
+  if (horizontal) gtk_widget_set_valign(outer,cross); else gtk_widget_set_halign(outer,cross);
+  if (horizontal) gtk_widget_set_halign(outer,expands?GTK_ALIGN_FILL:GTK_ALIGN_START);
+  else gtk_widget_set_valign(outer,expands?GTK_ALIGN_FILL:GTK_ALIGN_START);
+
+  CGFloat custom=[stack customSpacingAfterView:child];
+  if (custom<FLT_MAX && custom>stack.spacing) {
+    int extra=lround((custom-stack.spacing)*_scale);
+    if (horizontal) gtk_widget_set_margin_end(outer,extra); else gtk_widget_set_margin_bottom(outer,extra);
+  }
+  return outer;
 }
 // Whole native documents use GTK's own constraint solver. No shadow NSViews
 // or GNUstep layout engine participate in allocation or scrolling.
@@ -1508,8 +1770,9 @@ static void gs_split_pane_slot_init(GSSplitPaneSlot *slot) {}
           edge<2?GTK_CONSTRAINT_RELATION_GE:GTK_CONSTRAINT_RELATION_LE,
           NULL,edges[edge],1,0,GTK_CONSTRAINT_STRENGTH_REQUIRED));
     }
+    NSArray *arranging=stackArrangingConstraints(child);
     for (NSLayoutConstraint *c in child.constraints)
-      if (c.firstItem == child && !c.secondItem) [constraints addObject:c];
+      if (c.firstItem == child && !c.secondItem && ![arranging containsObject:c]) [constraints addObject:c];
     for(int axis=0;axis<2;axis++) {
       GtkOrientation orientation=axis==0?GTK_ORIENTATION_HORIZONTAL:GTK_ORIENTATION_VERTICAL;
       NSLayoutConstraintOrientation sourceAxis=axis==0?NSLayoutConstraintOrientationHorizontal:NSLayoutConstraintOrientationVertical;
@@ -1851,10 +2114,18 @@ static void gs_split_pane_slot_init(GSSplitPaneSlot *slot) {}
     } else if ([view isKindOfClass:[NSTextField class]]) {
       const char *text = [[(NSTextField *)view stringValue] UTF8String] ?: "";
       if (GTK_IS_EDITABLE(widget)) {
-        if(GTK_IS_ENTRY(widget)) entryFont(widget,[(NSTextField *)view font],_scale,NULL);
+        if(GTK_IS_ENTRY(widget) || GTK_IS_SEARCH_ENTRY(widget)) entryFont(widget,[(NSTextField *)view font],_scale,NULL);
         id edited=g_object_get_data(G_OBJECT(widget),"appkit-entry-edit-model");
         if ((!edited || ![edited isEqual:[(NSTextField *)view objectValue]])
-            && strcmp(gtk_editable_get_text(GTK_EDITABLE(widget)), text)) gtk_editable_set_text(GTK_EDITABLE(widget), text);
+            && strcmp(gtk_editable_get_text(GTK_EDITABLE(widget)), text)) {
+          gtk_editable_set_text(GTK_EDITABLE(widget), text);
+          if ([view isKindOfClass:[NSSearchField class]]) {
+            // A text the application sets is no search the user made.
+            NSString *value=[(NSTextField *)view stringValue] ?: @"";
+            g_object_set_data_full(G_OBJECT(widget),"appkit-searched-text",[value copy],releaseObject);
+            g_object_set_data_full(G_OBJECT(widget),"appkit-searching",[@([value length]>0) retain],releaseObject);
+          }
+        }
       } else if (GTK_IS_LABEL(widget) && strcmp(gtk_label_get_text(GTK_LABEL(widget)), text)) {
         gtk_label_set_text(GTK_LABEL(widget), text);
       }
@@ -2228,6 +2499,12 @@ static gboolean tabBarResynchronize(gpointer bridge)
   @try {
   NSTextField *field = g_object_get_data(G_OBJECT(widget), "appkit-view");
   NSString *text = [NSString stringWithUTF8String:gtk_editable_get_text(GTK_EDITABLE(widget))];
+  // GtkSearchEntry can report one change more than once; search once.
+  if ([field isKindOfClass:[NSSearchField class]]) {
+    NSString *searched=g_object_get_data(G_OBJECT(widget),"appkit-searched-text");
+    if (searched && [searched isEqual:text]) return;
+    g_object_set_data_full(G_OBJECT(widget),"appkit-searched-text",[text copy],releaseObject);
+  }
   id parsed=text;
   if (field.formatter) {
     BOOL valid=[field.formatter getObjectValue:&parsed forString:text errorDescription:NULL];
@@ -2248,8 +2525,42 @@ static gboolean tabBarResynchronize(gpointer bridge)
     if (transformer && [[transformer class] allowsReverseTransformation]) value = [transformer reverseTransformedValue:value];
     [destination setValue:value forKeyPath:key];
   }
-  if ([field isContinuous]) [field sendAction:[field action] to:[field target]];
+  if ([field isKindOfClass:[NSSearchField class]]) {
+    // A search field searches as the text changes, unless it sends only
+    // whole search strings (on Return), and tells its delegate when a
+    // search starts and ends.
+    NSSearchField *search=(id)field;
+    BOOL wasSearching=[g_object_get_data(G_OBJECT(widget),"appkit-searching") boolValue];
+    BOOL searching=[text length]>0;
+    g_object_set_data_full(G_OBJECT(widget),"appkit-searching",[@(searching) retain],releaseObject);
+    [[NSNotificationCenter defaultCenter] postNotificationName:NSControlTextDidChangeNotification object:search];
+    if (![(NSSearchFieldCell *)[search cell] sendsWholeSearchString] || !searching)
+      [search sendAction:[search action] to:[search target]];
+    id delegate=[search delegate];
+    if (searching && !wasSearching && [delegate respondsToSelector:@selector(searchFieldDidStartSearching:)])
+      [delegate searchFieldDidStartSearching:search];
+    if (!searching && wasSearching && [delegate respondsToSelector:@selector(searchFieldDidEndSearching:)])
+      [delegate searchFieldDidEndSearching:search];
+  } else if ([field isContinuous]) [field sendAction:[field action] to:[field target]];
   } @finally { _synchronizing=NO; [self release]; }
+}
+- (void)showSearchMenuForEntry:(GtkWidget *)entry
+{
+  NSSearchField *field=g_object_get_data(G_OBJECT(entry),"appkit-view");
+  NSMenu *template=[(NSSearchFieldCell *)[field cell] searchMenuTemplate];
+  if (!template) return;
+  NSMenu *menu=[[[NSMenu alloc] initWithTitle:[template title]] autorelease];
+  [menu setAutoenablesItems:[template autoenablesItems]];
+  [menu setDelegate:[template delegate]];
+  for (NSMenuItem *item in [template itemArray]) {
+    // These template tags are placeholders for AppKit's recent searches.
+    NSInteger tag=[item tag];
+    if (tag<NSSearchFieldRecentsTitleMenuItemTag || tag>NSSearchFieldNoRecentsMenuItemTag)
+      [menu addItem:[[item copy] autorelease]];
+  }
+  NSRect rect=[field convertRect:NSMakeRect(0,NSHeight(field.bounds),NSHeight(field.bounds),1) toView:nil];
+  if (!GTK4ShowNativeMenu(menu,[field.window convertRectToScreen:rect],field.window))
+    [NSMenu popUpContextMenu:menu withEvent:[NSApp currentEvent] forView:field];
 }
 - (void)activate:(GtkWidget *)widget
 {
@@ -2258,6 +2569,8 @@ static gboolean tabBarResynchronize(gpointer bridge)
   [self retain];
   @try {
     NSControl *control = g_object_get_data(G_OBJECT(widget), "appkit-view");
+    if ([control isKindOfClass:[NSSearchField class]] && GTK_IS_EDITABLE(widget))
+      [control setStringValue:[NSString stringWithUTF8String:gtk_editable_get_text(GTK_EDITABLE(widget))]];
     if ([control isKindOfClass:[NSComboBox class]]) {
       NSComboBox *combo=(id)control;
       if(GTK_IS_COMBO_BOX(widget)) {

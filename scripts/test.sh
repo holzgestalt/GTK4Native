@@ -35,6 +35,8 @@ clang $(gnustep-config --objc-flags) $(pkg-config --cflags gtk4) native-scroller
   -o "$test_build_dir/native-scroller-test" "${theme_libs[@]}" $(gnustep-config --gui-libs) $(pkg-config --libs gtk4)
 clang $(gnustep-config --objc-flags) $(pkg-config --cflags gtk4) native-view-test.m \
   -o "$test_build_dir/native-view-test" "${theme_libs[@]}" $(gnustep-config --gui-libs) $(pkg-config --libs gtk4)
+clang $(gnustep-config --objc-flags) $(pkg-config --cflags gtk4) native-stack-search-test.m \
+  -o "$test_build_dir/native-stack-search-test" "${theme_libs[@]}" $(gnustep-config --gui-libs) $(pkg-config --libs gtk4)
 clang $(gnustep-config --objc-flags) $(pkg-config --cflags gtk4-x11) theme-startup-test.m \
   -o "$test_build_dir/theme-startup-test" "${theme_libs[@]}" $(gnustep-config --gui-libs) $(pkg-config --libs gtk4-x11)
 for scale in 1 2; do
@@ -47,6 +49,7 @@ env -u GDK_BACKEND GDK_SCALE=2 EXPECTED_UI_SCALE=1 \
   xvfb-run -a timeout 15s "$test_build_dir/theme-startup-test" -GSScaleFactor 1
 for theme in Adwaita Adwaita:dark; do
   G_DEBUG=fatal-criticals GTK_THEME="$theme" xvfb-run -a timeout 15s "$test_build_dir/native-view-test"
+  G_DEBUG=fatal-criticals GTK_THEME="$theme" xvfb-run -a timeout 15s "$test_build_dir/native-stack-search-test"
   LC_ALL=C DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/gtk4native-no-session-bus DCONF_BACKEND=memory \
     GTK_THEME="$theme" xvfb-run -a timeout -k 2s 15s "$test_build_dir/native-file-panel-test"
   GTK_THEME="$theme" xvfb-run -a "$test_build_dir/renderer-test"
