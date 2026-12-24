@@ -99,6 +99,25 @@ static CGFloat splitPaneMinimum(NSSplitView *split,NSUInteger index)
   }
   return minimum;
 }
+// The largest size a pane's required constraints allow, or 0 for none.
+static CGFloat splitPaneMaximum(NSSplitView *split,NSUInteger index)
+{
+  NSView *pane=split.subviews[index];
+  NSLayoutAttribute axis=split.isVertical?NSLayoutAttributeWidth:NSLayoutAttributeHeight;
+  CGFloat maximum=0;
+  for(NSLayoutConstraint *c in [pane.constraints arrayByAddingObjectsFromArray:split.constraints])
+    if(c.firstItem==pane && !c.secondItem && c.firstAttribute==axis && c.priority>=1000
+        && c.relation!=NSLayoutRelationGreaterThanOrEqual && c.constant>0)
+      maximum=maximum>0?MIN(maximum,c.constant):c.constant;
+  id delegate=split.delegate;
+  if([delegate isKindOfClass:[NSSplitViewController class]]) {
+    NSArray *items=[delegate splitViewItems];
+    CGFloat itemMaximum=index<items.count?[(NSSplitViewItem *)items[index] maximumThickness]:0;
+    if(itemMaximum>0 && itemMaximum!=NSSplitViewItemUnspecifiedDimension)
+      maximum=maximum>0?MIN(maximum,itemMaximum):itemMaximum;
+  }
+  return maximum;
+}
 static void splitMinimumRequest(GtkWidget *widget,BOOL vertical,CGFloat minimum,CGFloat scale)
 {
   int width,height; gtk_widget_get_size_request(widget,&width,&height);
@@ -507,7 +526,24 @@ static BOOL supportedOrIsland(NSView *view)
 }
 static BOOL appKitLeaf(NSView *view) { return drawingLeaf(view) || island(view); }
 static void splitPositionChanged(GObject *paned,GParamSpec *spec,gpointer bridge)
-{ g_object_set_data(paned,"appkit-split-moved",GINT_TO_POINTER(1)); }
+{
+  // GtkPaned has no maximum: a divider stops where the panes on either side
+  // reach theirs, as in AppKit.
+  int position=gtk_paned_get_position(GTK_PANED(paned)), limited=position;
+  int startMaximum=GPOINTER_TO_INT(g_object_get_data(paned,"appkit-start-maximum"));
+  int endMaximum=GPOINTER_TO_INT(g_object_get_data(paned,"appkit-end-maximum"));
+  BOOL horizontal=gtk_orientable_get_orientation(GTK_ORIENTABLE(paned))==GTK_ORIENTATION_HORIZONTAL;
+  int extent=horizontal?gtk_widget_get_width(GTK_WIDGET(paned)):gtk_widget_get_height(GTK_WIDGET(paned));
+  if(endMaximum>0 && extent>0) {
+    int handle=0; GtkWidget *start=gtk_paned_get_start_child(GTK_PANED(paned)), *end=gtk_paned_get_end_child(GTK_PANED(paned));
+    for(GtkWidget *child=gtk_widget_get_first_child(GTK_WIDGET(paned));child;child=gtk_widget_get_next_sibling(child))
+      if(child!=start && child!=end) { int size=0; gtk_widget_measure(child,horizontal?GTK_ORIENTATION_HORIZONTAL:GTK_ORIENTATION_VERTICAL,-1,&size,NULL,NULL,NULL); handle+=size; }
+    limited=MAX(limited,extent-handle-endMaximum);
+  }
+  if(startMaximum>0) limited=MIN(limited,startMaximum);
+  if(limited!=position) { gtk_paned_set_position(GTK_PANED(paned),limited); return; }
+  g_object_set_data(paned,"appkit-split-moved",GINT_TO_POINTER(1));
+}
 /* As in AppKit, a pane that its split view does not resize keeps its size
    when the window gets smaller, and the window stops at the size where the
    panes that resize reach their minimum. GtkPaned instead shrinks the other
@@ -1394,7 +1430,12 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
         resizeEnd|=splitPaneResizes(split,remaining);
       gtk_paned_set_resize_end_child(GTK_PANED(paned),resizeEnd);
       CGFloat size=split.isVertical?NSWidth(pane.frame):NSHeight(pane.frame);
+      CGFloat startMaximum=splitPaneMaximum(split,i);
+      if(startMaximum>0) size=MIN(size,startMaximum);
       gtk_paned_set_position(GTK_PANED(paned),lround(size*_scale));
+      g_object_set_data(G_OBJECT(paned),"appkit-start-maximum",GINT_TO_POINTER(lround(startMaximum*_scale)));
+      if(i+2==panes.count)
+        g_object_set_data(G_OBJECT(paned),"appkit-end-maximum",GINT_TO_POINTER(lround(splitPaneMaximum(split,i+1)*_scale)));
       if (previous) {
         splitMinimumRequest(paned,split.isVertical,GPOINTER_TO_INT(g_object_get_data(G_OBJECT(previous),"appkit-end-minimum")),1);
         gtk_paned_set_end_child(GTK_PANED(previous),paned);
@@ -2113,6 +2154,47 @@ static BOOL springsContainer(NSView *view,GtkWidget *widget)
       g_object_set_data(G_OBJECT(widget),axis==0?"appkit-hugging-h":"appkit-hugging-v",guide);
       GTK4NativeAutoLayoutAddConstraint(layout,gtk_constraint_new(widget,attr,GTK_CONSTRAINT_RELATION_EQ,
         guide,attr,1,0,GTK_CONSTRAINT_STRENGTH_REQUIRED));
+    }
+    if (!child.translatesAutoresizingMaskIntoConstraints) {
+      // A view that neither translates its autoresizing mask nor has
+      // constraints placing it on an axis has no layout there: AppKit leaves
+      // its frame as it is, while GtkConstraintLayout would put it anywhere
+      // inside its container. The only view in its container fills it, as a
+      // controller's view added to a placeholder; others keep their frame.
+      for(int axis=0;axis<2;axis++) {
+        BOOL placed=NO,sized=NO;
+        for(NSLayoutConstraint *c in constraints) {
+          for(int side=0;side<2;side++) {
+            id item=side==0?c.firstItem:c.secondItem;
+            if(item!=child) continue;
+            NSLayoutAttribute attr=side==0?c.firstAttribute:c.secondAttribute;
+            BOOL horizontal=attr==NSLayoutAttributeLeft || attr==NSLayoutAttributeRight || attr==NSLayoutAttributeLeading
+              || attr==NSLayoutAttributeTrailing || attr==NSLayoutAttributeCenterX || attr==NSLayoutAttributeWidth;
+            if(attr==NSLayoutAttributeNotAnAttribute || horizontal!=(axis==0)) continue;
+            BOOL dimension=attr==NSLayoutAttributeWidth || attr==NSLayoutAttributeHeight;
+            if(dimension) sized=YES;
+            else if(c.secondItem) placed=YES;
+          }
+        }
+        if(placed) continue;
+        GtkConstraintAttribute lead=axis==0?GTK_CONSTRAINT_ATTRIBUTE_LEFT:GTK_CONSTRAINT_ATTRIBUTE_TOP;
+        GtkConstraintAttribute trail=axis==0?GTK_CONSTRAINT_ATTRIBUTE_RIGHT:GTK_CONSTRAINT_ATTRIBUTE_BOTTOM;
+        GtkConstraintAttribute extent=axis==0?GTK_CONSTRAINT_ATTRIBUTE_WIDTH:GTK_CONSTRAINT_ATTRIBUTE_HEIGHT;
+        if(view.subviews.count==1) {
+          GTK4NativeAutoLayoutAddConstraint(layout,gtk_constraint_new(widget,lead,GTK_CONSTRAINT_RELATION_EQ,
+            NULL,lead,1,0,GTK_CONSTRAINT_STRENGTH_REQUIRED));
+          if(!sized) GTK4NativeAutoLayoutAddConstraint(layout,gtk_constraint_new(widget,trail,GTK_CONSTRAINT_RELATION_EQ,
+            NULL,trail,1,0,GTK_CONSTRAINT_STRENGTH_REQUIRED));
+          continue;
+        }
+        NSRect frame=[layoutInput(child)[0] rectValue];
+        NSSize parentSize=[layoutInput(child)[1] sizeValue];
+        CGFloat origin=axis==0?NSMinX(frame):(view.isFlipped?NSMinY(frame):parentSize.height-NSMaxY(frame));
+        GTK4NativeAutoLayoutAddConstraint(layout,gtk_constraint_new_constant(widget,lead,GTK_CONSTRAINT_RELATION_EQ,
+          origin*_scale,GTK_CONSTRAINT_STRENGTH_REQUIRED));
+        if(!sized) GTK4NativeAutoLayoutAddConstraint(layout,gtk_constraint_new_constant(widget,extent,GTK_CONSTRAINT_RELATION_EQ,
+          (axis==0?NSWidth(frame):NSHeight(frame))*_scale,GTK_CONSTRAINT_STRENGTH_REQUIRED));
+      }
     }
     if (child.translatesAutoresizingMaskIntoConstraints) {
       BOOL centerIcon = child == frameBasedIcon
@@ -2975,7 +3057,8 @@ static gboolean tabBarResynchronize(gpointer bridge)
     if (widget) gtk_widget_queue_draw(widget);
   }
 }
-- (BOOL)ownsLayoutForNativeView:(NSView *)view { return !_invalidated; }
+// GTK places an island, and AppKit lays out what is inside it.
+- (BOOL)ownsLayoutForNativeView:(NSView *)view { return !_invalidated && !island(view); }
 - (BOOL)ownsBackgroundForNativeView:(NSView *)view { return !_invalidated; }
 - (void)layoutNativeView:(NSView *)view
 {
