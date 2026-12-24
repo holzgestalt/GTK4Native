@@ -213,6 +213,9 @@ static gboolean controlScroll(GtkEventControllerScroll *controller, double dx, d
   NSMutableSet *seen = [NSMutableSet set];
   NSMutableSet *seenScrolls = [NSMutableSet set];
   NSMutableArray *pending = [NSMutableArray array];
+  // Panes of a container that can't be shown natively as a whole: each is
+  // shown natively only as a whole, or left to AppKit.
+  NSMutableSet *wholeOnly = [NSMutableSet set];
   NSWindow *window = [_host window];
   if ([window contentView]) [pending addObject:[window contentView]];
   if ([_host titlebarAccessoryArea]) [pending addObjectsFromArray:[[_host titlebarAccessoryArea] subviews]];
@@ -223,6 +226,8 @@ static gboolean controlScroll(GtkEventControllerScroll *controller, double dx, d
   while ([pending count]) {
     NSView *view = [[[pending lastObject] retain] autorelease]; [pending removeLastObject];
     if ([view isHiddenOrHasHiddenAncestor]) continue;
+    if ([wholeOnly containsObject:key(view)]
+        && (!(buttonControl(view) || GTK4NativeCanWrapView(view)) || ![GTK4NativeView supportsView:view])) continue;
     // Native tables translate their own descendants. Cell-based table controls
     // and custom-drawn button subclasses keep their existing fallback.
     if ([view isKindOfClass:[NSTableView class]]) continue;
@@ -313,7 +318,17 @@ static gboolean controlScroll(GtkEventControllerScroll *controller, double dx, d
     BOOL scene=(view==window.contentView);
     BOOL custom=GTK4NativeCanWrapView(view);
     if (!buttonControl(view) && !scene && !custom) { [pending addObjectsFromArray:view.subviews]; continue; }
-    if (![GTK4NativeView supportsView:view]) { if(scene || custom) [pending addObjectsFromArray:view.subviews]; continue; }
+    if (![GTK4NativeView supportsView:view]) {
+      if(scene || custom) [pending addObjectsFromArray:view.subviews];
+      // A split view which can't be shown natively as a whole (one with a
+      // text editor in a pane) may still have panes which can.
+      else if([view isKindOfClass:[NSSplitView class]] && ![wholeOnly containsObject:key(view)])
+        for (NSView *pane in view.subviews) {
+          [wholeOnly addObject:key(pane)];
+          [pending addObject:pane];
+        }
+      continue;
+    }
     NSValue *identity = key(view); [seen addObject:identity];
     GTK4ControlPeer *peer = [_peers objectForKey:identity];
     NSMutableArray *nextSignature=[NSMutableArray array];

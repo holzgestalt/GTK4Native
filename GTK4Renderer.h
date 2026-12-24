@@ -16,6 +16,10 @@ typedef struct {
   GtkWidget *menubar;
   GtkWidget *menubar_item;
   GtkWidget *menu_separator;
+  /* The indicators of a check button and of a radio button, which draw
+   * AppKit's switch and radio images. */
+  GtkWidget *check;
+  GtkWidget *radio;
 } GTK4Renderer;
 /* A real GtkScrollbar supplies CSS, minimum thumb size and range geometry.
  * Index 0 is horizontal, 1 is vertical. All dimensions are GTK logical units. */

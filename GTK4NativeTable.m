@@ -13,6 +13,9 @@
 + (id)peerForTable:(NSTableView *)table inWindow:(NSWindow *)window;
 - (NSView *)cellForRow:(NSInteger)row;
 - (void)selectionChanged:(NSNotification *)notification;
+- (void)becomeFirstResponder;
+- (void)takeFocus;
+- (void)showMenuForRow:(NSArray *)arguments;
 @end
 
 @interface GTK4NativeRow : NSObject
@@ -156,6 +159,7 @@ static void setup(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer
   g_signal_connect(row->_expander, "clicked", G_CALLBACK(groupToggled), row);
   gtk_box_append(GTK_BOX(row->_box), row->_expander);
   gtk_list_item_set_child(item, row->_box);
+  g_object_set_data(G_OBJECT(row->_box), "appkit-row-box", row);
   g_object_set_data_full(G_OBJECT(item), "appkit-row", row, releaseRow);
   [((GTK4NativeTable *)data)->_rows addObject:row];
 }
@@ -315,6 +319,62 @@ static void nativeActivate(GtkListView *list, guint position, gpointer data)
   GTK4NativeTable *peer = data;
   if (peer->_table) [NSApp sendAction:[peer->_table doubleAction] to:[peer->_table target] from:peer->_table];
 }
+/* A cell's editor has the focus, and keeps its own first responder and keys. */
+static BOOL editingCell(GTK4NativeTable *peer)
+{
+  GtkRoot *root = gtk_widget_get_root(peer->_list);
+  GtkWidget *focus = root ? gtk_root_get_focus(root) : NULL;
+  return focus && (GTK_IS_EDITABLE(focus) || GTK_IS_TEXT_VIEW(focus));
+}
+/* GTK's focus is in the list: AppKit's is in the table, so that the
+ * responder chain (Copy, Select All and the table's own actions) reaches it,
+ * as when an AppKit table is clicked. */
+static void nativeFocusEntered(GtkEventControllerFocus *focus, gpointer data)
+{
+  // GTK sets the window's focus widget after this signal.
+  [(GTK4NativeTable *)data performSelector:@selector(takeFocus) withObject:nil afterDelay:0];
+}
+/* The scroller's handler, after the list's own shortcuts such as Control-Space:
+ * a shortcut the list doesn't handle goes to AppKit, which matches it to a
+ * menu item or sends it to the first responder: the table, for Copy. Its
+ * modifiers are the Wayland backend's, where Control is Command. */
+static gboolean nativeKeyPressed(GtkEventControllerKey *controller, guint keyval, guint code,
+  GdkModifierType state, gpointer data)
+{
+  GTK4NativeTable *peer = data;
+  if (!peer->_table || !(state & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK | GDK_META_MASK))
+      || editingCell(peer))
+    return FALSE;
+  NSWindow *window = [peer->_table window];
+  gunichar ch = gdk_keyval_to_unicode(gdk_keyval_to_lower(keyval));
+  if (!window || !ch) return FALSE;
+  [peer becomeFirstResponder];
+  char utf8[8] = {0}; g_unichar_to_utf8(ch, utf8);
+  NSString *text = [NSString stringWithUTF8String:utf8];
+  NSUInteger flags = ((state & (GDK_CONTROL_MASK | GDK_SUPER_MASK | GDK_META_MASK)) ? NSCommandKeyMask : 0)
+    | ((state & GDK_ALT_MASK) ? NSAlternateKeyMask : 0) | ((state & GDK_SHIFT_MASK) ? NSShiftKeyMask : 0);
+  NSEvent *event = [NSEvent keyEventWithType:NSKeyDown location:NSZeroPoint modifierFlags:flags
+    timestamp:g_get_monotonic_time() / 1e6 windowNumber:[window windowNumber] context:nil
+    characters:text charactersIgnoringModifiers:text isARepeat:NO keyCode:code];
+  [NSApp postEvent:event atStart:NO];
+  return TRUE;
+}
+/* A secondary click shows the table's context menu, from -menuForEvent:,
+ * for the row under the pointer. */
+static void nativeSecondaryPressed(GtkGestureClick *gesture, int presses, double x, double y, gpointer data)
+{
+  GTK4NativeTable *peer = data;
+  if (!peer->_table) return;
+  GtkWidget *picked = gtk_widget_pick(peer->_list, x, y, GTK_PICK_DEFAULT);
+  GTK4NativeRow *row = NULL;
+  for (GtkWidget *widget = picked; widget && !row; widget = gtk_widget_get_parent(widget))
+    row = g_object_get_data(G_OBJECT(widget), "appkit-row-box");
+  NSInteger position = row ? (NSInteger)gtk_list_item_get_position(row->_item) : -1;
+  if (position == (NSInteger)GTK_INVALID_LIST_POSITION) position = -1;
+  // AppKit's menu runs its own event loop: not inside this GTK handler.
+  [peer performSelector:@selector(showMenuForRow:)
+             withObject:@[@(position), @(x / MAX(peer->_scale, .001))] afterDelay:0];
+}
 
 static void teardownColumn(GtkSignalListItemFactory *factory, GtkListItem *item, gpointer data)
 { teardownRow(factory,item,((GTK4NativeColumn *)data)->_peer); }
@@ -331,6 +391,40 @@ static BOOL sceneContainsTable(NSView *view, NSTableView *table)
 }
 
 @implementation GTK4NativeTable
+- (void)becomeFirstResponder
+{
+  NSWindow *window = [_table window];
+  if (_table && window && [window firstResponder] != _table && [_table acceptsFirstResponder])
+    [window makeFirstResponder:_table];
+}
+- (void)takeFocus
+{
+  if (!_table) return;
+  GtkRoot *root = gtk_widget_get_root(_list);
+  GtkWidget *focus = root ? gtk_root_get_focus(root) : NULL;
+  if (focus && (focus == _list || gtk_widget_is_ancestor(focus, _list)) && !editingCell(self))
+    [self becomeFirstResponder];
+}
+- (void)showMenuForRow:(NSArray *)arguments
+{
+  NSTableView *table = _table;
+  NSWindow *window = [table window];
+  if (!table || !window) return;
+  [self becomeFirstResponder];
+  NSInteger row = [[arguments objectAtIndex:0] integerValue];
+  NSRect rect = row >= 0 && row < [table numberOfRows] ? [table rectOfRow:row] : [table visibleRect];
+  NSPoint point = NSMakePoint(NSMinX([table visibleRect]) + [[arguments objectAtIndex:1] doubleValue], NSMidY(rect));
+  NSEvent *event = [NSEvent mouseEventWithType:NSRightMouseDown
+                                      location:[table convertPoint:point toView:nil]
+                                 modifierFlags:0
+                                     timestamp:[[NSProcessInfo processInfo] systemUptime]
+                                  windowNumber:[window windowNumber]
+                                       context:nil
+                                   eventNumber:0
+                                    clickCount:1
+                                      pressure:1];
+  [table rightMouseDown:event];
+}
 + (id)attachedPeerForTable:(NSTableView *)table
 { return [self attachedPeerForTable:table inWindow:table.window]; }
 + (id)attachedPeerForTable:(NSTableView *)table inWindow:(NSWindow *)window
@@ -428,8 +522,19 @@ static BOOL sceneContainsTable(NSView *view, NSTableView *table)
   }
   g_signal_connect(peer->_selection, "selection-changed", G_CALLBACK(nativeSelection), peer);
   g_signal_connect(peer->_list, "activate", G_CALLBACK(nativeActivate), peer);
+  GtkEventController *focus = gtk_event_controller_focus_new();
+  g_signal_connect(focus, "enter", G_CALLBACK(nativeFocusEntered), peer);
+  gtk_widget_add_controller(peer->_list, focus);
+  GtkGesture *secondary = gtk_gesture_click_new();
+  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(secondary), GDK_BUTTON_SECONDARY);
+  gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(secondary), GTK_PHASE_CAPTURE);
+  g_signal_connect(secondary, "pressed", G_CALLBACK(nativeSecondaryPressed), peer);
+  gtk_widget_add_controller(peer->_list, GTK_EVENT_CONTROLLER(secondary));
   peer->_scroller = gtk_scrolled_window_new();
   g_object_ref_sink(peer->_scroller);
+  GtkEventController *keys = gtk_event_controller_key_new();
+  g_signal_connect(keys, "key-pressed", G_CALLBACK(nativeKeyPressed), peer);
+  gtk_widget_add_controller(peer->_scroller, keys);
   gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(peer->_scroller), columnView ? GTK_POLICY_AUTOMATIC : GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(peer->_scroller), peer->_list);
   installDropIndicatorStyle(gtk_widget_get_display(peer->_list));

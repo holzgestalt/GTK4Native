@@ -4,11 +4,44 @@
 #include <gtk/gtk.h>
 #include <libintl.h>
 
+/* An accessory view that only lets the user pick from one pop-up button, such
+ * as NSDocument's file type, is the chooser's own kind of choice: return the
+ * pop-up and the label shown with it. Any other accessory returns nil. */
+static NSPopUpButton *choicePopUp(NSView *view, NSString **label)
+{
+  NSPopUpButton *popUp = nil;
+  NSMutableArray *pending = [NSMutableArray arrayWithObject:view];
+  while ([pending count]) {
+    NSView *next = [pending lastObject]; [pending removeLastObject];
+    if ([next isHidden]) continue;
+    if ([next isKindOfClass:[NSPopUpButton class]]) {
+      if (popUp || [(NSPopUpButton *)next pullsDown]) return nil;
+      popUp = (NSPopUpButton *)next;
+      continue;
+    }
+    if ([next isKindOfClass:[NSTextField class]]) {
+      NSTextField *field = (NSTextField *)next;
+      if ([field isEditable]) return nil;
+      if (label && ![*label length]) *label = [field stringValue];
+      continue;
+    }
+    if ([next isKindOfClass:[NSBox class]]) {
+      if (label && ![*label length] && [(NSBox *)next titlePosition] != NSNoTitle) *label = [(NSBox *)next title];
+    } else if ([next class] != [NSView class]) {
+      return nil;
+    }
+    [pending addObjectsFromArray:[next subviews]];
+  }
+  return popUp;
+}
+
 /* GtkFileChooserNative can use the desktop portal and otherwise supplies GTK's
- * real chooser. Never emulate accessory views or silently ignore delegates. */
+ * real chooser. Never emulate other accessory views or silently ignore
+ * delegates. */
 static BOOL canUseNative(NSSavePanel *panel)
 {
-  if ([panel showsHiddenFiles] || [panel accessoryView] || [panel delegate] || !gdk_display_get_default()) return NO;
+  if ([panel showsHiddenFiles] || [panel delegate] || !gdk_display_get_default()) return NO;
+  if ([panel accessoryView] && !choicePopUp([panel accessoryView], NULL)) return NO;
   if ([panel isKindOfClass:[NSOpenPanel class]]) {
     NSOpenPanel *open = (NSOpenPanel *)panel;
     if ([open canChooseDirectories] == [open canChooseFiles]) return NO;
@@ -62,6 +95,22 @@ static NSArray *choose(NSSavePanel *panel, NSString *directory, NSString *name)
       g_object_unref(filter);
     }
   }
+  NSString *choiceLabel = nil;
+  NSPopUpButton *popUp = [panel accessoryView] ? choicePopUp([panel accessoryView], &choiceLabel) : nil;
+  NSInteger choices = [popUp numberOfItems];
+  if (choices > 1) {
+    const char **identifiers = calloc(choices + 1, sizeof(char *));
+    const char **labels = calloc(choices + 1, sizeof(char *));
+    for (NSInteger i = 0; i < choices; i++) {
+      identifiers[i] = [[NSString stringWithFormat:@"%ld", (long)i] UTF8String];
+      labels[i] = [[popUp itemTitleAtIndex:i] UTF8String];
+    }
+    gtk_file_chooser_add_choice(chooser, "accessory", [choiceLabel ?: @"" UTF8String], identifiers, labels);
+    gtk_file_chooser_set_choice(chooser, "accessory",
+      [[NSString stringWithFormat:@"%ld", (long)MAX(0, [popUp indexOfSelectedItem])] UTF8String]);
+    free(identifiers);
+    free(labels);
+  }
   int response = GTK_RESPONSE_NONE;
   g_signal_connect(native, "response", G_CALLBACK(responded), &response);
   gtk_native_dialog_set_modal(GTK_NATIVE_DIALOG(native), TRUE);
@@ -74,6 +123,15 @@ static NSArray *choose(NSSavePanel *panel, NSString *directory, NSString *name)
                            beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
   }
   NSMutableArray *paths = [NSMutableArray array];
+  if (response == GTK_RESPONSE_ACCEPT && choices > 1) {
+    // Pick the item as the user would have in the pop-up, so its action runs.
+    const char *choice = gtk_file_chooser_get_choice(chooser, "accessory");
+    NSInteger index = choice ? atol(choice) : -1;
+    if (index >= 0 && index < choices && index != [popUp indexOfSelectedItem]) {
+      [popUp selectItemAtIndex:index];
+      [popUp sendAction:[popUp action] to:[popUp target]];
+    }
+  }
   if (response == GTK_RESPONSE_ACCEPT) {
     GListModel *files = gtk_file_chooser_get_files(chooser);
     for (guint i = 0; i < g_list_model_get_n_items(files); i++) {

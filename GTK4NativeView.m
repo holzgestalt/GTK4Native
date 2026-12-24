@@ -575,6 +575,19 @@ static void entryFocusLeft(GtkEventControllerFocus *controller,gpointer data)
   g_object_set_data(G_OBJECT(entry),"appkit-entry-edit-model",NULL);
   gtk_widget_queue_draw(entry); // The host synchronizes after GTK's callback.
 }
+static NSArray *actionModes(void)
+{
+  return @[NSDefaultRunLoopMode, NSModalPanelRunLoopMode, NSEventTrackingRunLoopMode];
+}
+// -runModalForWindow: checks -stopModal only after an AppKit event. A native
+// button's click is GTK's, so wake the modal loop after its action.
+static void wakeModalLoop(void)
+{
+  if (![NSApp modalWindow]) return;
+  [NSApp postEvent:[NSEvent otherEventWithType:NSApplicationDefined location:NSZeroPoint modifierFlags:0
+                                     timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0]
+           atStart:NO];
+}
 static void activated(GtkWidget *widget, gpointer bridge) { [(GTK4NativeView *)bridge activate:widget]; }
 static void pullDownActivated(GtkWidget *widget,gpointer bridge)
 {
@@ -2829,11 +2842,8 @@ static gboolean tabBarResynchronize(gpointer bridge)
         id<NSMenuItem> item = [popup itemAtIndex:index];
         if ([item isEnabled] && ![item isSeparatorItem]) {
           [popup selectItemAtIndex:index];
-          // Use the menu item's ordinary action path. NSPopUpButtonCell updates
-          // selected-index/tag/value bindings before sending the popup action.
-          [[popup cell] setControlView:popup];
-          if ([item action]) [NSApp sendAction:[item action] to:[item target] from:item];
-          else [popup sendAction:[popup action] to:[popup target]];
+          [self performSelector:@selector(sendPopUpAction:) withObject:@[popup, item]
+                     afterDelay:0 inModes:actionModes()];
         }
       }
       [self synchronize];
@@ -2863,14 +2873,38 @@ static gboolean tabBarResynchronize(gpointer bridge)
             [(NSButton *)sibling setState:sibling == button ? NSOnState : NSOffState];
       } else if (GTK_IS_CHECK_BUTTON(widget) || GTK_IS_TOGGLE_BUTTON(widget)) [button setNextState];
     }
-    [control sendAction:[control action] to:[control target]];
-    if ([control isKindOfClass:[NSSegmentedControl class]]
-        && [(NSSegmentedControl *)control trackingMode] == NSSegmentSwitchTrackingMomentary) {
-      NSInteger index = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "appkit-segment"));
-      [(NSSegmentedCell *)control.cell setSelected:NO forSegment:index];
-    }
     [self synchronize];
+    [self performSelector:@selector(sendControlAction:)
+               withObject:@[control, @(GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "appkit-segment")))]
+               afterDelay:0 inModes:actionModes()];
   } @finally { [self release]; }
+}
+// The control's state changes in GTK's signal handler, but its action is sent
+// after GTK returns. An action may run a modal loop (-runModalForWindow:), and
+// windows only build and place their GTK widgets outside GTK's dispatch
+// (g_main_depth() == 0): a panel opened inside the handler stayed empty and
+// took no input.
+- (void)sendPopUpAction:(NSArray *)popupAndItem
+{
+  NSPopUpButton *popup = [popupAndItem objectAtIndex:0];
+  id<NSMenuItem> item = [popupAndItem objectAtIndex:1];
+  // Use the menu item's ordinary action path. NSPopUpButtonCell updates
+  // selected-index/tag/value bindings before sending the popup action.
+  [[popup cell] setControlView:popup];
+  if ([item action]) [NSApp sendAction:[item action] to:[item target] from:item];
+  else [popup sendAction:[popup action] to:[popup target]];
+  if (!_invalidated) [self synchronize];
+  wakeModalLoop();
+}
+- (void)sendControlAction:(NSArray *)controlAndSegment
+{
+  NSControl *control = [controlAndSegment objectAtIndex:0];
+  [control sendAction:[control action] to:[control target]];
+  if ([control isKindOfClass:[NSSegmentedControl class]]
+      && [(NSSegmentedControl *)control trackingMode] == NSSegmentSwitchTrackingMomentary)
+    [(NSSegmentedCell *)control.cell setSelected:NO forSegment:[[controlAndSegment objectAtIndex:1] integerValue]];
+  if (!_invalidated) [self synchronize];
+  wakeModalLoop();
 }
 - (void)scrollChanged:(GtkWidget *)widget
 {

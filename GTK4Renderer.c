@@ -119,6 +119,16 @@ gboolean gtk4_renderer_init(GTK4Renderer *r)
   gtk_fixed_put(GTK_FIXED(box), r->menubar, 0, 0);
   r->menu_separator = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
   gtk_fixed_put(GTK_FIXED(box), r->menu_separator, 0, 0);
+  GtkWidget *checkButton = gtk_check_button_new();
+  GtkWidget *radioButton = gtk_check_button_new();
+  GtkWidget *radioGroup = gtk_check_button_new();
+  // A check button in a group draws a radio indicator.
+  gtk_check_button_set_group(GTK_CHECK_BUTTON(radioButton), GTK_CHECK_BUTTON(radioGroup));
+  gtk_fixed_put(GTK_FIXED(box), checkButton, 0, 0);
+  gtk_fixed_put(GTK_FIXED(box), radioButton, 0, 0);
+  gtk_fixed_put(GTK_FIXED(box), radioGroup, 0, 0);
+  r->check = find_css_node(checkButton, "check");
+  r->radio = find_css_node(radioButton, "radio");
   GSimpleActionGroup *actions = g_simple_action_group_new();
   GSimpleAction *action = g_simple_action_new("item", NULL);
   g_action_map_add_action(G_ACTION_MAP(actions), G_ACTION(action));

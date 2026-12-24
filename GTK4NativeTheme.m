@@ -3,6 +3,7 @@
 #import <GNUstepGUI/GSClassicTheme.h>
 #import <GNUstepGUI/GSDisplayServer.h>
 #import "GTK4Renderer.h"
+#include <locale.h>
 #import "GTK4NativeMenu.h"
 #import "GTK4NativeFilePanel.h"
 #import "GTK4NativeWindow.h"
@@ -120,6 +121,42 @@ void GTK4NativeRoundWindowCorners(GtkWidget *window, gpointer unused)
 
 @interface NSWindow (GTK4NativeMenuPrivate)
 - (GSWindowDecorationView *)windowView;
+@end
+
+/* A switch or radio image drawn as GTK's check or radio indicator, for the
+ * check boxes and radio buttons that AppKit draws itself. */
+@interface GTK4NativeIndicatorRep : NSImageRep
+{
+  GtkWidget *_indicator;   // the renderer's; not retained
+  GtkStateFlags _state;
+}
+- (id)initWithIndicator:(GtkWidget *)indicator state:(GtkStateFlags)state size:(NSSize)size;
+@end
+
+@interface GTK4NativeTheme (Indicators)
+- (BOOL)paintWidget:(GtkWidget *)widget state:(GtkStateFlags)state
+             frame:(NSRect)frame view:(NSView *)view;
+@end
+
+@implementation GTK4NativeIndicatorRep
+- (id)initWithIndicator:(GtkWidget *)indicator state:(GtkStateFlags)state size:(NSSize)size
+{
+  if ((self = [super init])) {
+    _indicator = indicator; _state = state;
+    [self setSize:size];
+    [self setAlpha:YES];
+    [self setColorSpaceName:NSDeviceRGBColorSpace];
+  }
+  return self;
+}
+- (BOOL)draw
+{
+  GSTheme *theme = [GSTheme theme];
+  if (![theme isKindOfClass:[GTK4NativeTheme class]]) return NO;
+  NSSize size = [self size];
+  return [(GTK4NativeTheme *)theme paintWidget:_indicator state:_state
+    frame:NSMakeRect(0, 0, size.width, size.height) view:[NSView focusView]];
+}
 @end
 
 @implementation GTK4NativeTheme
@@ -296,6 +333,10 @@ void GTK4NativeRoundWindowCorners(GtkWidget *window, gpointer unused)
       && !g_getenv("GDK_BACKEND") && !gdk_display_get_default())
     gdk_set_allowed_backends("x11,*");
   _available = gtk4_renderer_init(&_renderer);
+  // gtk_init sets every locale category from the environment. GNUstep reads
+  // and writes numbers, as in property lists, with C's decimal point: keep
+  // LC_NUMERIC at "C", or a German locale saves 0.5 as "0,5" and reads 0.
+  setlocale(LC_NUMERIC, "C");
   if (!_available) NSLog(@"GTK4Native: GTK could not connect to the display; using GNUstep drawing.");
 }
 - (void)displayServerDidConnect
@@ -311,12 +352,44 @@ void GTK4NativeRoundWindowCorners(GtkWidget *window, gpointer unused)
 - (void)activate
 {
   [super activate];
-  if(_available) GTK4NativeInstallTemplateImages();
+  if(_available) {
+    GTK4NativeInstallTemplateImages();
+    [self installIndicatorImages];
+  }
   _desktopScale=GSCurrentServer() ? [[NSScreen mainScreen] userSpaceScaleFactor] : 0;
   if (_available && !_desktopTimer) {
     _desktopTimer=[NSTimer timerWithTimeInterval:0.25 target:self
       selector:@selector(synchronizeDesktopScale:) userInfo:nil repeats:YES];
     [[NSRunLoop mainRunLoop] addTimer:_desktopTimer forMode:NSRunLoopCommonModes];
+  }
+}
+/* AppKit's switch and radio images become GTK's indicators. Each named image
+ * keeps its identity, which NSButtonCell compares, and gets the indicator in
+ * place of its bitmap. Deactivating the theme reloads the bitmaps. */
+- (void)installIndicatorImages
+{
+  static const struct { NSString *name; BOOL radio; GtkStateFlags state; } images[] = {
+    { @"GSSwitch", NO, 0 },
+    { @"GSSwitchSelected", NO, GTK_STATE_FLAG_CHECKED },
+    { @"GSSwitchMixed", NO, GTK_STATE_FLAG_INCONSISTENT },
+    { @"GSRadio", YES, 0 },
+    { @"GSRadioSelected", YES, GTK_STATE_FLAG_CHECKED },
+  };
+  for (NSUInteger i = 0; i < sizeof(images) / sizeof(images[0]); i++) {
+    GtkWidget *indicator = images[i].radio ? _renderer.radio : _renderer.check;
+    NSImage *image = [NSImage imageNamed:images[i].name];
+    if (!indicator || !image) continue;
+    int width = 0, height = 0;
+    gtk_widget_measure(indicator, GTK_ORIENTATION_HORIZONTAL, -1, NULL, &width, NULL, NULL);
+    gtk_widget_measure(indicator, GTK_ORIENTATION_VERTICAL, -1, NULL, &height, NULL, NULL);
+    NSSize size = NSMakeSize(MAX(width, 14), MAX(height, 14));
+    GTK4NativeIndicatorRep *rep = [[GTK4NativeIndicatorRep alloc]
+      initWithIndicator:indicator state:images[i].state size:size];
+    for (NSImageRep *old in [[[image representations] copy] autorelease])
+      [image removeRepresentation:old];
+    [image addRepresentation:rep];
+    [image setSize:size];
+    [rep release];
   }
 }
 - (void)synchronizeDesktopScale:(id)sender
@@ -615,8 +688,10 @@ static void setNativeColors(NSColorList *list, GtkWidget *widget)
 
 - (BOOL)handlesTextFieldCell:(NSTextFieldCell *)cell
 {
-  return _available && [cell isBezeled] && [cell drawsBackground] &&
-    [[cell backgroundColor] isEqual:[NSColor textBackgroundColor]];
+  // AppKit draws a bezeled field's bezel whether or not it draws its
+  // background; only a custom background color needs GNUstep's drawing.
+  return _available && [cell isBezeled] && (![cell drawsBackground] ||
+    [[cell backgroundColor] isEqual:[NSColor textBackgroundColor]]);
 }
 
 - (NSRect)textFieldContentRectForCell:(NSTextFieldCell *)cell frame:(NSRect)frame
