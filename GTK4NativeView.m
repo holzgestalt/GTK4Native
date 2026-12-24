@@ -7,6 +7,7 @@
 #import "GTK4NativeMenu.h"
 #import "GTK4NativeAutoLayout.h"
 #import <GNUstepGUI/GSTabBar.h>
+#import <GNUstepGUI/GSWindowDecorationView.h>
 #include <objc/runtime.h>
 static char layoutInputKey;
 // Retain the initial spring/strut coordinate system across native scene
@@ -479,6 +480,32 @@ BOOL GTK4NativeIsStandardTableCell(NSView *view)
 }
 static BOOL drawingLeaf(NSView *view)
 { return [view isKindOfClass:[NSTextView class]] || [view isKindOfClass:[NSTableView class]] || [view isKindOfClass:[NSRulerView class]]; }
+/* A view the scene can't show natively, such as a button with a menu or a
+   field with its own formatter, is an island: AppKit draws it with its
+   subviews in one widget, and it takes its input through AppKit's event
+   queue. Its ancestors stay native. +supportsView: marks the islands of the
+   tree it checks. */
+static char islandKey;
+static BOOL island(NSView *view) { return objc_getAssociatedObject(view,&islandKey)!=nil; }
+static void setIsland(NSView *view,BOOL flag)
+{
+  if(island(view)!=flag) objc_setAssociatedObject(view,&islandKey,flag?@YES:nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+// Scroll and clip views keep their own adapters; their parts are not views
+// of their own to draw.
+static BOOL islandCapable(NSView *view)
+{
+  return ![view isKindOfClass:[NSClipView class]] && ![view isKindOfClass:[NSScroller class]]
+    && ![view isKindOfClass:[GSWindowDecorationView class]] && view!=[[view window] contentView];
+}
+// Shows the view natively, or as an island; NO when it can be neither.
+static BOOL supportedOrIsland(NSView *view)
+{
+  if([GTK4NativeView supportsView:view]) { setIsland(view,NO); return YES; }
+  if(!islandCapable(view)) return NO;
+  setIsland(view,YES); return YES;
+}
+static BOOL appKitLeaf(NSView *view) { return drawingLeaf(view) || island(view); }
 static void splitPositionChanged(GObject *paned,GParamSpec *spec,gpointer bridge)
 { g_object_set_data(paned,"appkit-split-moved",GINT_TO_POINTER(1)); }
 /* As in AppKit, a pane that its split view does not resize keeps its size
@@ -983,6 +1010,9 @@ static void documentStructureInternal(NSView *view,NSMutableArray *signature,BOO
   NSRect frame=[peer respondsToSelector:@selector(configurationFrameForView:)]?[peer configurationFrameForView:view]:view.frame;
   [signature addObject:@[[NSValue valueWithPointer:view],[NSValue valueWithRect:root||!frames?NSZeroRect:frame],
     @(view.isFlipped),@(view.translatesAutoresizingMaskIntoConstraints),@(root?0:view.autoresizingMask)]];
+  // An island's subviews are AppKit's: a field editor coming and going in
+  // it changes nothing in the scene.
+  if(island(view)) { [signature addObject:@"island"]; return; }
   [signature addObject:structure(view)];
   NSArray *arranging=stackArrangingConstraints(view);
   for(NSLayoutConstraint *c in view.constraints)
@@ -1162,12 +1192,12 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
   if ([view isKindOfClass:[NSTableView class]] && g_strcmp0(g_getenv("GTK4_NATIVE_TABLES"),"0")==0) return NO;
   if (drawingLeaf(view)) return YES;
   if ([view isKindOfClass:[NSSplitView class]]) {
-    for (NSView *pane in view.subviews) if (![self supportsView:pane]) return NO;
+    for (NSView *pane in view.subviews) if (!supportedOrIsland(pane)) return NO;
     return YES;
   }
   if ([view isKindOfClass:[NSScrollView class]]) {
     NSScrollView *scroll=(id)view;
-    return scroll.documentView && [self supportsView:scroll.documentView];
+    return scroll.documentView && supportedOrIsland(scroll.documentView);
   }
   if([view isKindOfClass:[NSPathControl class]]) return [(NSPathControl *)view pathStyle]==NSPathStyleStandard;
   BOOL control = [view isKindOfClass:[NSColorWell class]] || [view isKindOfClass:[NSTabView class]] || [view isKindOfClass:[NSBox class]] || [view isKindOfClass:[NSStepper class]] || [view isKindOfClass:[NSSlider class]] || [view isKindOfClass:[NSProgressIndicator class]] || [view isKindOfClass:[NSTextField class]] || [view isKindOfClass:[NSImageView class]]
@@ -1222,12 +1252,13 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
     if (first != view && [first superview] != view) return NO;
     if (second && second != view && [second superview] != view) return NO;
   }
-  for (NSView *child in GTK4NativeChildrenForView(view)) if (![self supportsView:child]) return NO;
+  for (NSView *child in GTK4NativeChildrenForView(view)) if (!supportedOrIsland(child)) return NO;
   return YES;
 }
 - (id)initWithView:(NSView *)view scale:(CGFloat)scale
 {
-  if (![GTK4NativeView supportsView:view]) { [self release]; return nil; }
+  // A split view's pane may be an island.
+  if (![GTK4NativeView supportsView:view] && !island(view)) { [self release]; return nil; }
   if ((self = [super init])) {
     _view = [view retain]; _scale = scale;
     _embeddedTables=[NSMutableArray new];
@@ -1314,6 +1345,7 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
   NSArray *input=layoutInput(view);
   GtkWidget *widget = NULL;
   if ([view respondsToSelector:@selector(gtk4NativeWidget)]) widget = [(id<GTK4NativeCustomView>)view gtk4NativeWidget];
+  else if (island(view)) widget=GTK4NativeIslandViewNew(view,_scale);
   else if ([view isKindOfClass:[NSSplitView class]]) {
     NSSplitView *split=(id)view;
     NSArray *panes=split.subviews;
@@ -1753,7 +1785,7 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
   g_object_set_data_full(G_OBJECT(widget),"appkit-reflected-frame",[[NSValue valueWithRect:view.frame] retain],releaseObject);
   if ([view identifier]) gtk_widget_set_name(widget, [[view identifier] UTF8String]);
   g_object_set_data(G_OBJECT(widget),"appkit-bridge",self);
-  if (layoutContainer(view) && ![view isKindOfClass:[NSSplitView class]] && !drawingLeaf(view)) {
+  if (layoutContainer(view) && ![view isKindOfClass:[NSSplitView class]] && !appKitLeaf(view)) {
     BOOL stack=g_object_get_data(G_OBJECT(widget),"appkit-native-stack")!=NULL;
     BOOL stackView=g_object_get_data(G_OBJECT(widget),"appkit-stack-view")!=NULL;
     CGFloat previousEnd=0;
@@ -1967,7 +1999,7 @@ static BOOL springsContainer(NSView *view,GtkWidget *widget)
   NSMutableArray *containers=[NSMutableArray array];
   for(NSView *view in _widgets) {
     if([_paneScenes objectForKey:view]) continue;
-    if(!layoutContainer(view) || [view isKindOfClass:[NSSplitView class]] || drawingLeaf(view)) continue;
+    if(!layoutContainer(view) || [view isKindOfClass:[NSSplitView class]] || appKitLeaf(view)) continue;
     GtkWidget *widget=[[_widgets objectForKey:view] pointerValue];
     BOOL changed=objc_getAssociatedObject(view,&layoutInputKey)!=layoutInput(view);
     for(NSView *child in GTK4NativeChildrenForView(view))
@@ -2956,7 +2988,11 @@ static gboolean tabBarResynchronize(gpointer bridge)
 - (BOOL)focusNativeView:(NSView *)view
 {
   GtkWidget *widget=[self widgetForView:view];
-  return !_invalidated && widget && gtk_widget_grab_focus(widget);
+  if (_invalidated || !widget) return NO;
+  // An island's view edits and takes keys as AppKit's: GTK's focus only
+  // sends them to the island.
+  if (island(view)) { gtk_widget_grab_focus(widget); return NO; }
+  return gtk_widget_grab_focus(widget);
 }
 - (void)invalidate
 {

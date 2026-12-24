@@ -1,0 +1,100 @@
+#import <AppKit/AppKit.h>
+#import "GTK4NativeWindow.h"
+#import "GTK4NativeControls.h"
+#import "GTK4NativeView.h"
+#import "GTK4NativeCustomView.h"
+
+/* Views a scene can't show natively, as in Glyphs' font window (a button
+   with a menu, a highlight-mode matrix, a field with its own formatter), are
+   drawn by AppKit inside the scene; their containers and siblings stay
+   native. */
+
+#define CHECK(value, message) NSCAssert((value), (message))
+
+@interface LabelFormatter : NSFormatter
+@end
+@implementation LabelFormatter
+- (NSString *)stringForObjectValue:(id)value { return [value description]; }
+- (BOOL)getObjectValue:(id *)value forString:(NSString *)string errorDescription:(NSString **)error
+{ *value=string; return YES; }
+@end
+
+static void pump(double seconds)
+{
+  NSDate *end = [NSDate dateWithTimeIntervalSinceNow:seconds];
+  while ([end timeIntervalSinceNow] > 0) {
+    for (int i=0;i<64 && g_main_context_pending(NULL);i++) g_main_context_iteration(NULL,FALSE);
+    NSEvent *event = [NSApp nextEventMatchingMask:NSAnyEventMask
+      untilDate:[NSDate dateWithTimeIntervalSinceNow:.005] inMode:NSDefaultRunLoopMode dequeue:YES];
+    if (event) [NSApp sendEvent:event];
+    [NSApp updateWindows];
+  }
+}
+
+int main(int argc, char **argv)
+{
+  NSAutoreleasePool *pool=[NSAutoreleasePool new];
+  setvbuf(stdout,NULL,_IOLBF,0);
+  [NSApplication sharedApplication];
+  NSWindow *window=[[NSWindow alloc] initWithContentRect:NSMakeRect(100,100,500,300)
+    styleMask:NSTitledWindowMask|NSResizableWindowMask backing:NSBackingStoreBuffered defer:NO];
+  NSView *content=[window contentView];
+
+  NSSplitView *split=[[[NSSplitView alloc] initWithFrame:NSMakeRect(0,0,500,300)] autorelease];
+  [split setVertical:YES];
+  [split setAutoresizingMask:NSViewWidthSizable|NSViewHeightSizable];
+  NSView *left=[[[NSView alloc] initWithFrame:NSMakeRect(0,0,200,300)] autorelease];
+  NSView *right=[[[NSView alloc] initWithFrame:NSMakeRect(201,0,299,300)] autorelease];
+  [split addSubview:left]; [split addSubview:right];
+  [content addSubview:split];
+
+  NSTextField *plain=[[[NSTextField alloc] initWithFrame:NSMakeRect(10,260,180,24)] autorelease];
+  [left addSubview:plain];
+  NSButton *menuButton=[[[NSButton alloc] initWithFrame:NSMakeRect(10,10,80,24)] autorelease];
+  [menuButton setTitle:@"Menu"];
+  NSMenu *menu=[[[NSMenu alloc] initWithTitle:@"Menu"] autorelease];
+  [menu addItemWithTitle:@"One" action:NULL keyEquivalent:@""];
+  [menuButton setMenu:menu];
+  [left addSubview:menuButton];
+
+  NSMatrix *matrix=[[[NSMatrix alloc] initWithFrame:NSMakeRect(10,200,120,20) mode:NSHighlightModeMatrix
+    cellClass:[NSButtonCell class] numberOfRows:1 numberOfColumns:4] autorelease];
+  [right addSubview:matrix];
+  NSTextField *formatted=[[[NSTextField alloc] initWithFrame:NSMakeRect(10,160,120,24)] autorelease];
+  [formatted setFormatter:[[LabelFormatter new] autorelease]];
+  [formatted setStringValue:@"label"];
+  [right addSubview:formatted];
+  NSButton *button=[[[NSButton alloc] initWithFrame:NSMakeRect(10,10,80,24)] autorelease];
+  [button setTitle:@"Plain"];
+  [right addSubview:button];
+
+  CHECK([GTK4NativeView supportsView:split], @"islands keep the split view native");
+
+  [window makeKeyAndOrderFront:nil]; pump(1);
+  GTK4NativeWindowDecorationView *host=(id)[content superview];
+  GTK4NativeControls *peers=host->_nativeControls;
+
+  GtkWidget *nativePlain=[peers widgetForView:plain], *nativeButton=[peers widgetForView:button];
+  CHECK(nativePlain && !GTK4NativeIsCustomView(nativePlain), @"the plain field is a GTK widget");
+  CHECK(nativeButton && GTK_IS_BUTTON(nativeButton), @"the plain button is a GtkButton");
+  GtkWidget *islandMenu=[peers widgetForView:menuButton], *islandMatrix=[peers widgetForView:matrix],
+    *islandField=[peers widgetForView:formatted];
+  CHECK(GTK4NativeIsCustomView(islandMenu), @"the button with a menu is drawn by AppKit");
+  CHECK(GTK4NativeIsCustomView(islandMatrix), @"the highlight-mode matrix is drawn by AppKit");
+  CHECK(GTK4NativeIsCustomView(islandField), @"the field with its own formatter is drawn by AppKit");
+  CHECK(gtk_widget_get_mapped(islandMenu) && gtk_widget_get_mapped(islandMatrix) && gtk_widget_get_mapped(islandField),
+    @"the islands are shown");
+  CHECK(gtk_widget_get_width(islandMatrix)==120 && gtk_widget_get_height(islandMatrix)==20, @"an island has its view's size");
+
+  // Editing the formatted field puts the field editor into it: an AppKit
+  // subview of the island, which keeps the scene as it is.
+  [window makeFirstResponder:formatted]; pump(.5);
+  CHECK([formatted currentEditor]!=nil, @"the island field is being edited");
+  CHECK(gtk_root_get_focus(gtk_widget_get_root(islandField))==islandField, @"GTK sends the keys to the island");
+  CHECK([peers widgetForView:formatted]==islandField && [peers widgetForView:plain]==nativePlain,
+    @"editing in an island builds nothing again");
+
+  printf("island tests passed\n");
+  [pool release];
+  return 0;
+}

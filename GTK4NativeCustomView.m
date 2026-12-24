@@ -21,6 +21,10 @@
   BOOL dispatching;
   NSMutableArray *pendingEvents;
   BOOL windowContent;
+  // An island: a view the scene can't show natively, drawn by AppKit with its
+  // subviews, whose input goes through AppKit's event queue as the window
+  // content's does, so that AppKit hit-tests it.
+  BOOL island;
   NSSize preferredSize;
 }
 - (void)snapshot:(GtkSnapshot *)snapshot;
@@ -117,7 +121,7 @@ static void pressed(GtkGestureClick *gesture,int count,double x,double y,gpointe
     gtk_gesture_set_state(GTK_GESTURE(gesture),GTK_EVENT_SEQUENCE_DENIED); return;
   }
   drawing->button=gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(gesture)); drawing->clicks=count;
-  if(drawing->windowContent) gtk_widget_grab_focus(drawing->widget);
+  if(drawing->windowContent || drawing->island) gtk_widget_grab_focus(drawing->widget);
   else if ([drawing->source acceptsFirstResponder]) {
     [drawing->source.window makeFirstResponder:drawing->source];
     gtk_widget_grab_focus(drawing->widget);
@@ -163,7 +167,7 @@ static void focusEnter(GtkEventControllerFocus *controller,gpointer data)
 {
   GTK4CustomDrawing *drawing=data;
   if (drawing->input) gtk_im_context_focus_in(drawing->input);
-  if (!drawing->windowContent && drawing->source.window.firstResponder!=drawing->source) [drawing->source.window makeFirstResponder:drawing->source];
+  if (!drawing->windowContent && !drawing->island && drawing->source.window.firstResponder!=drawing->source) [drawing->source.window makeFirstResponder:drawing->source];
 }
 static void focusLeave(GtkEventControllerFocus *controller,gpointer data)
 { GTK4CustomDrawing *drawing=data; if (drawing->input) gtk_im_context_focus_out(drawing->input); }
@@ -171,7 +175,7 @@ static void commit(GtkIMContext *input,const char *text,gpointer data)
 {
   GTK4CustomDrawing *drawing=[(id)data retain];
   @try {
-    id target=drawing->windowContent ? drawing->source.window.firstResponder : drawing->source;
+    id target=drawing->windowContent || drawing->island ? drawing->source.window.firstResponder : drawing->source;
     if([target respondsToSelector:@selector(insertText:)]) [target insertText:[NSString stringWithUTF8String:text]];
   }
   @finally { [drawing release]; }
@@ -292,15 +296,30 @@ GtkWidget *GTK4NativeWindowContentNew(NSView *view,CGFloat scale)
   gtk_widget_set_focusable(widget,TRUE);
   return widget;
 }
+GtkWidget *GTK4NativeIslandViewNew(NSView *view,CGFloat scale)
+{
+  GtkWidget *widget=GTK4NativeCustomViewNew(view,scale);
+  GTK4CustomDrawing *drawing=((GSAppKitWidget *)widget)->drawing;
+  drawing->island=YES;
+  if(!drawing->input) {
+    drawing->input=gtk_im_multicontext_new(); gtk_im_context_set_client_widget(drawing->input,widget);
+    g_signal_connect(drawing->input,"commit",G_CALLBACK(commit),drawing);
+  }
+  GtkEventController *scroll=gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
+  g_signal_connect(scroll,"scroll",G_CALLBACK(windowScrolled),drawing);
+  gtk_widget_add_controller(widget,scroll);
+  gtk_widget_set_focusable(widget,TRUE);
+  return widget;
+}
 void GTK4NativeWindowContentDetach(GtkWidget *widget)
 {
   if(GTK4NativeIsCustomView(widget)) ((GSAppKitWidget *)widget)->drawing->source=nil;
 }
 
-static void drawWindowSubtree(NSView *view,NSRect rect)
+static void drawWindowSubtree(NSView *view,NSRect rect,BOOL root)
 {
   if([view isHidden]) return;
-  if(GSNativeViewPeerForView(view)) return;
+  if(!root && GSNativeViewPeerForView(view)) return;
   if([view isKindOfClass:[NSTableView class]] && [view valueForKey:@"_nativeTableView"]) return;
   NSGraphicsContext *context=[NSGraphicsContext currentContext];
   [context lockFocusView:view inRect:rect];
@@ -317,7 +336,7 @@ static void drawWindowSubtree(NSView *view,NSRect rect)
       NSAffineTransform *transform=[NSAffineTransform transform];
       [transform setTransformStruct:(NSAffineTransformStruct){x.x-origin.x,x.y-origin.y,y.x-origin.x,y.y-origin.y,origin.x,origin.y}];
       [NSGraphicsContext saveGraphicsState];
-      @try { [transform concat]; NSRectClip(local); drawWindowSubtree(child,local); }
+      @try { [transform concat]; NSRectClip(local); drawWindowSubtree(child,local,NO); }
       @finally { [NSGraphicsContext restoreGraphicsState]; }
     }
   } @finally { [context unlockFocusView:view needsFlush:NO]; }
@@ -373,7 +392,7 @@ static void drawWindowSubtree(NSView *view,NSRect rect)
       [transform scaleXBy:scale*backing yBy:(source.isFlipped?-1:1)*scale*backing];
       [transform translateXBy:-NSMinX(source.bounds) yBy:-(source.isFlipped?NSMinY(source.bounds):NSMaxY(source.bounds))]; [transform concat];
       NSRectClip(rect); NSRectFillUsingOperation(rect,NSCompositeClear);
-      if(windowContent) drawWindowSubtree(source,rect); else GSDrawNativeView(source,rect);
+      if(windowContent || island) drawWindowSubtree(source,rect,YES); else GSDrawNativeView(source,rect);
     } @finally {
       [context unlockFocusView:source needsFlush:NO];
       [NSGraphicsContext restoreGraphicsState]; [context flushGraphics]; [NSGraphicsContext setCurrentContext:previous];
@@ -407,7 +426,7 @@ static void drawWindowSubtree(NSView *view,NSRect rect)
     /* Window input belongs to AppKit's event queue. Dispatching mouseDown
      * from a run-loop performer keeps that performer active throughout split
      * tracking, preventing the autodisplay performers from running until up. */
-    if (windowContent || dispatching) { [NSApp postEvent:event atStart:NO]; return; }
+    if (windowContent || island || dispatching) { [NSApp postEvent:event atStart:NO]; return; }
     SEL method=type==NSMouseMoved?@selector(mouseMoved:):type==NSMouseEntered?@selector(mouseEntered:):type==NSMouseExited?@selector(mouseExited:)
       :type==NSLeftMouseDown?@selector(mouseDown:):type==NSLeftMouseUp?@selector(mouseUp:):type==NSLeftMouseDragged?@selector(mouseDragged:)
       :type==NSRightMouseDown?@selector(rightMouseDown:):type==NSRightMouseUp?@selector(rightMouseUp:):type==NSRightMouseDragged?@selector(rightMouseDragged:)
@@ -435,7 +454,7 @@ static void drawWindowSubtree(NSView *view,NSRect rect)
   NSEvent *event=[NSEvent keyEventWithType:up?NSKeyUp:NSKeyDown location:NSZeroPoint modifierFlags:modifiers(state)
     timestamp:g_get_monotonic_time()/1e6 windowNumber:source.window.windowNumber context:nil
     characters:text charactersIgnoringModifiers:text isARepeat:NO keyCode:code];
-  if(windowContent) { [NSApp postEvent:event atStart:NO]; return; }
+  if(windowContent || island) { [NSApp postEvent:event atStart:NO]; return; }
   NSArray *request=@[event,NSStringFromSelector(up?@selector(keyUp:):@selector(keyDown:))];
   [pendingEvents addObject:request];
   [[NSRunLoop mainRunLoop] performSelector:@selector(deliver:) target:self

@@ -940,6 +940,14 @@ static NSMenuView *hostedMenuView(NSView *decoration)
   if (!_appKitContent || !gtk_widget_get_mapped(_host)) return;
   if (![window isKeyWindow] && !gtk_window_is_active(GTK_WINDOW(_host))) return;
   if ([NSApp modalWindow] && [NSApp modalWindow] != window && ![window worksWhenModal]) return;
+  // A responder inside an island, such as the field editor of a field drawn
+  // by AppKit, takes its keys through the island's widget.
+  id responder = [window firstResponder];
+  if ([responder isKindOfClass:[NSView class]])
+    for (NSView *view = [(NSView *)responder superview]; view && view != self; view = [view superview]) {
+      id<GSNativeViewPeer> peer = GSNativeViewPeerForView(view);
+      if (peer) { [peer focusNativeView:view]; return; }
+    }
   gtk_widget_grab_focus(_appKitContent);
 }
 - (BOOL)miniaturizeNativeWindow
