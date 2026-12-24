@@ -1191,6 +1191,11 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
   if ([view respondsToSelector:@selector(gtk4NativeWidget)]) return YES;
   if ([view isKindOfClass:[NSTableView class]] && g_strcmp0(g_getenv("GTK4_NATIVE_TABLES"),"0")==0) return NO;
   if (drawingLeaf(view)) return YES;
+  // A view with very many subviews, as a grid of items, is drawn by AppKit,
+  // which draws only what is visible. As GTK widgets, every one of them
+  // would be laid out and checked again at each update of the window. The
+  // count also ends the check before it reaches them.
+  if ([[view subviews] count] > 100) return NO;
   if ([view isKindOfClass:[NSSplitView class]]) {
     for (NSView *pane in view.subviews) if (!supportedOrIsland(pane)) return NO;
     return YES;

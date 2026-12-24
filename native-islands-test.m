@@ -9,6 +9,8 @@
    drawn by AppKit inside the scene; their containers and siblings stay
    native. */
 
+#import <objc/runtime.h>
+
 #define CHECK(value, message) NSCAssert((value), (message))
 
 @interface LabelFormatter : NSFormatter
@@ -18,6 +20,11 @@
 - (BOOL)getObjectValue:(id *)value forString:(NSString *)string errorDescription:(NSString **)error
 { *value=string; return YES; }
 @end
+
+static long asks;
+static IMP supports;
+static BOOL countedAsk(id self, SEL _cmd, NSView *view)
+{ asks++; return ((BOOL(*)(id,SEL,NSView *))supports)(self,_cmd,view); }
 
 static void pump(double seconds)
 {
@@ -93,6 +100,33 @@ int main(int argc, char **argv)
   CHECK(gtk_root_get_focus(gtk_widget_get_root(islandField))==islandField, @"GTK sends the keys to the island");
   CHECK([peers widgetForView:formatted]==islandField && [peers widgetForView:plain]==nativePlain,
     @"editing in an island builds nothing again");
+
+  // A grid of items, as Glyphs' font view, whose items hold views that are
+  // islands themselves: AppKit draws it as a whole, and an update of the
+  // window doesn't go through its items.
+  [window makeFirstResponder:nil];
+  NSScrollView *scroll=[[[NSScrollView alloc] initWithFrame:NSMakeRect(150,40,140,110)] autorelease];
+  [scroll setHasVerticalScroller:YES];
+  NSView *grid=[[[NSView alloc] initWithFrame:NSMakeRect(0,0,120,1500)] autorelease];
+  for (int i=0;i<150;i++) {
+    NSView *item=[[[NSView alloc] initWithFrame:NSMakeRect(0,i*10,120,10)] autorelease];
+    NSTextField *name=[[[NSTextField alloc] initWithFrame:NSMakeRect(0,0,60,10)] autorelease];
+    [name setFormatter:[[LabelFormatter new] autorelease]];
+    [item addSubview:name];
+    [item addSubview:[[[NSView alloc] initWithFrame:NSMakeRect(60,0,60,10)] autorelease]];
+    [grid addSubview:item];
+  }
+  [scroll setDocumentView:grid];
+  [right addSubview:scroll];
+  pump(.5);
+  CHECK(GTK4NativeIsCustomView([peers widgetForView:grid]), @"a grid of many items is drawn by AppKit");
+  CHECK([peers widgetForView:[[grid subviews] objectAtIndex:0]]==NULL, @"its items have no widgets");
+  Class bridge=[GTK4NativeView class];
+  supports=method_setImplementation(class_getClassMethod(bridge,@selector(supportsView:)),(IMP)countedAsk);
+  [peers update];
+  method_setImplementation(class_getClassMethod(bridge,@selector(supportsView:)),supports);
+  printf("one update checks %ld views\n",asks);
+  CHECK(asks<50, @"an update doesn't check the grid's items");
 
   printf("island tests passed\n");
   [pool release];
