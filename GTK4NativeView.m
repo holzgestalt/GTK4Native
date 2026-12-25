@@ -351,9 +351,51 @@ static BOOL compatibilityView(NSView *view,NSString *className)
 // Compile an unambiguous linear arrangement of ordinary source views to GtkBox.
 // Use the initial frames, never partially reflected allocations, for ordering.
 // Overlapping forms and compound rows retain their full constraint layout.
+/* As in AppKit, a constraint may relate views anywhere below the view that
+   holds it, as fields in different rows of a stack view. The theme's layout
+   manager then solves the containers in between with the holding view's
+   layout (see GTK4NativeAutoLayout.m), so they stay constraint containers:
+   not GtkBoxes, nor springs layouts. */
+static BOOL deepEnd(NSView *view,id item)
+{ return [item isKindOfClass:[NSView class]] && item!=view && [(NSView *)item superview]!=view; }
+static BOOL hasDeepConstraints(NSView *view)
+{
+  for(NSLayoutConstraint *c in view.constraints)
+    if(deepEnd(view,c.firstItem) || deepEnd(view,c.secondItem)) return YES;
+  return NO;
+}
+static BOOL betweenDeepConstraint(NSView *view)
+{
+  if(!GTK4NativeAutoLayoutIsNative()) return NO;
+  for(NSView *holder=view.superview;holder;holder=holder.superview) {
+    // Only containers lay out their constraints in GTK.
+    if([holder isKindOfClass:[NSScrollView class]] || [holder isKindOfClass:[NSClipView class]]
+        || [holder isKindOfClass:[NSSplitView class]] || [holder isKindOfClass:[NSTabView class]]
+        || [holder isKindOfClass:[NSBox class]] || [holder isKindOfClass:[NSTableView class]]) continue;
+    for(NSLayoutConstraint *c in holder.constraints)
+      for(int end=0;end<2;end++) {
+        id item=end==0?c.firstItem:c.secondItem;
+        if(deepEnd(holder,item) && item!=view && [(NSView *)item isDescendantOf:view]) return YES;
+      }
+  }
+  return NO;
+}
+/* A view between one that holds a constraint and an end of it: the layout
+   manager merges only its own containers. */
+static BOOL containerView(NSView *view);
+static BOOL customView(NSView *view);
+static BOOL mergeableContainer(NSView *view)
+{
+  return (containerView(view) || customView(view))
+    && ![view isKindOfClass:[NSScrollView class]] && ![view isKindOfClass:[NSClipView class]]
+    && ![view isKindOfClass:[NSSplitView class]] && ![view isKindOfClass:[NSTabView class]]
+    && ![view isKindOfClass:[NSBox class]] && ![view isKindOfClass:[NSTableCellView class]]
+    && ![view isKindOfClass:[NSTableView class]];
+}
 static NSArray *linearSubviews(NSView *view,GtkOrientation *orientation)
 {
   if(view.class!=NSView.class || view.subviews.count<2) return nil;
+  if(betweenDeepConstraint(view)) return nil;
   // GtkBox sizing below compiles springs/struts. A constrained child without
   // that sizing model must retain its actual constraint relationships.
   for(NSView *child in view.subviews)
@@ -405,7 +447,7 @@ NSArray *GTK4NativeChildrenForView(NSView *view)
 /* A stack view arranges its views itself, so it becomes a GtkBox: one that
    draws and handles nothing of its own, and whose subviews are all arranged
    (gravity areas keep their containers). */
-static BOOL nativeStackView(NSView *view)
+static BOOL plainStackView(NSView *view)
 {
   if (![view isKindOfClass:[NSStackView class]]
       || class_getMethodImplementation(view.class,@selector(drawRect:))
@@ -416,6 +458,13 @@ static BOOL nativeStackView(NSView *view)
   if (arranged.count!=view.subviews.count) return NO;
   for (NSView *child in view.subviews) if (![arranged containsObject:child]) return NO;
   return YES;
+}
+/* A stack view that constraints cross (see deepEnd()) lays out the
+   constraints gui's stack view makes instead, as any container. */
+static BOOL nativeStackView(NSView *view)
+{
+  return plainStackView(view)
+    && !(GTK4NativeAutoLayoutIsNative() && (hasDeepConstraints(view) || betweenDeepConstraint(view)));
 }
 /* The constraints gui's stack view makes to arrange its views. GtkBox
    arranges them instead, so they stay out of the GTK layout. */
@@ -446,7 +495,7 @@ static GtkAlign stackCrossAlign(NSStackView *stack)
 static BOOL containerView(NSView *view)
 {
   if ([view respondsToSelector:@selector(gtk4NativeWidget)]) return NO;
-  if (nativeStackView(view)) return YES;
+  if (plainStackView(view)) return YES;
   if (compatibilityView(view,@"GSWhiteView")) return YES;
   // AppKit's visual effect view draws nothing itself.
   return [view class] == [NSView class] || [view class] == [NSTableCellView class]
@@ -1063,7 +1112,10 @@ static void documentStructureInternal(NSView *view,NSMutableArray *signature,BOO
   // it changes nothing in the scene.
   if(island(view)) { [signature addObject:@"island"]; return; }
   [signature addObject:structure(view)];
-  NSArray *arranging=stackArrangingConstraints(view);
+  // A GtkBox arranges a native stack view's views itself; other stack views
+  // lay out the constraints gui's stack view makes, which it makes again when
+  // a view is hidden or shown.
+  NSArray *arranging=nativeStackView(view)?stackArrangingConstraints(view):nil;
   for(NSLayoutConstraint *c in view.constraints)
     if(![arranging containsObject:c])
       [signature addObject:@[[NSValue valueWithPointer:c],@(c.constant),@(c.priority)]];
@@ -1299,14 +1351,30 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
       != class_getMethodImplementation(base,@selector(drawRect:))) return NO;
   if (base && !wrapped && class_getMethodImplementation([view class],@selector(mouseDown:))
       != class_getMethodImplementation(base,@selector(mouseDown:))) return NO;
+  BOOL deep=NO;
   for (NSLayoutConstraint *constraint in [view constraints]) {
     if (!attribute([constraint firstAttribute]) || ([constraint secondItem] && !attribute([constraint secondAttribute]))) return NO;
-    NSView *first = [constraint firstItem], *second = [constraint secondItem];
-    // GtkConstraintLayout relates the container and its direct children.
-    if (first != view && [first superview] != view) return NO;
-    if (second && second != view && [second superview] != view) return NO;
+    for (int end=0;end<2;end++) {
+      id item = end==0 ? [constraint firstItem] : [constraint secondItem];
+      if (!item || item == view || [item superview] == view) continue;
+      // Views further below are laid out with this view's constraints when
+      // only containers lie in between (see deepEnd()).
+      if (!GTK4NativeAutoLayoutIsNative() || ![item isKindOfClass:[NSView class]] || ![item isDescendantOf:view]) return NO;
+      for (NSView *between=[item superview];between!=view;between=[between superview])
+        if (!mergeableContainer(between)) return NO;
+      deep=YES;
+    }
   }
   for (NSView *child in GTK4NativeChildrenForView(view)) if (!supportedOrIsland(child)) return NO;
+  // The children's check has decided which views are islands, whose layout
+  // AppKit keeps.
+  if (deep) for (NSLayoutConstraint *constraint in [view constraints])
+    for (int end=0;end<2;end++) {
+      id item = end==0 ? [constraint firstItem] : [constraint secondItem];
+      if (!deepEnd(view,item)) continue;
+      for (NSView *between=[item superview];between!=view;between=[between superview])
+        if (island(between)) return NO;
+    }
   return YES;
 }
 - (id)initWithView:(NSView *)view scale:(CGFloat)scale
@@ -1821,7 +1889,7 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
     g_signal_connect(widget, GTK_IS_CHECK_BUTTON(widget) ? "toggled" : "clicked", G_CALLBACK(activated), self);
   } else if (containerView(view)) {
     BOOL fillingChild=NO;
-    if(view.constraints.count==0 && view.subviews.count==1) {
+    if(view.constraints.count==0 && view.subviews.count==1 && !betweenDeepConstraint(view)) {
       NSView *child=view.subviews[0]; NSArray *childInput=layoutInput(child);
       NSRect rect=[childInput[0] rectValue]; NSSize parent=[childInput[1] sizeValue];
       fillingChild=child.translatesAutoresizingMaskIntoConstraints
@@ -2021,7 +2089,7 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
 static BOOL springsContainer(NSView *view,GtkWidget *widget)
 {
   if(!G_TYPE_CHECK_INSTANCE_TYPE(widget,gs_native_container_get_type())
-      || [view isKindOfClass:[NSTableCellView class]] || view.constraints.count) return NO;
+      || [view isKindOfClass:[NSTableCellView class]] || view.constraints.count || betweenDeepConstraint(view)) return NO;
   for(NSView *child in view.subviews) {
     if(!child.translatesAutoresizingMaskIntoConstraints) return NO;
     for(NSLayoutConstraint *c in child.constraints) if(c.firstItem==child && !c.secondItem) return NO;
@@ -2162,11 +2230,29 @@ static BOOL springsContainer(NSView *view,GtkWidget *widget)
         gtk_constraint_guide_set_nat_size(guide,natural,0);
         gtk_constraint_guide_set_max_size(guide,maximum,G_MAXINT);
       }
-      gtk_constraint_guide_set_strength(guide,MAX(1,(int)MIN(hugging,resistance)*1000));
+      // As in AppKit, growing past the natural size costs the hugging
+      // priority and shrinking below it the compression resistance: when
+      // they differ, one guide holds the view from growing, another from
+      // shrinking. Several views tied to one size (fields lined up across
+      // rows, say) then take the size the most resistant one needs, not one
+      // in between.
+      BOOL split=hugging!=resistance && resistance<1000;
+      gtk_constraint_guide_set_strength(guide,MAX(1,(int)(split?hugging:MIN(hugging,resistance))*1000));
       GTK4NativeAutoLayoutAddGuide(layout,guide);
       g_object_set_data(G_OBJECT(widget),axis==0?"appkit-hugging-h":"appkit-hugging-v",guide);
-      GTK4NativeAutoLayoutAddConstraint(layout,gtk_constraint_new(widget,attr,GTK_CONSTRAINT_RELATION_EQ,
+      GTK4NativeAutoLayoutAddConstraint(layout,gtk_constraint_new(widget,attr,split?GTK_CONSTRAINT_RELATION_LE:GTK_CONSTRAINT_RELATION_EQ,
         guide,attr,1,0,GTK_CONSTRAINT_STRENGTH_REQUIRED));
+      if(split) {
+        GtkConstraintGuide *resisting=gtk_constraint_guide_new();
+        gtk_constraint_guide_set_min_size(resisting,axis==0?lround(minimum):0,axis==1?lround(minimum):0);
+        gtk_constraint_guide_set_nat_size(resisting,axis==0?natural:0,axis==1?natural:0);
+        gtk_constraint_guide_set_max_size(resisting,G_MAXINT,G_MAXINT);
+        gtk_constraint_guide_set_strength(resisting,MAX(1,(int)resistance*1000));
+        GTK4NativeAutoLayoutAddGuide(layout,resisting);
+        g_object_set_data(G_OBJECT(widget),axis==0?"appkit-resistance-h":"appkit-resistance-v",resisting);
+        GTK4NativeAutoLayoutAddConstraint(layout,gtk_constraint_new(widget,attr,GTK_CONSTRAINT_RELATION_GE,
+          resisting,attr,1,0,GTK_CONSTRAINT_STRENGTH_REQUIRED));
+      }
     }
     if (!child.translatesAutoresizingMaskIntoConstraints) {
       // A view that neither translates its autoresizing mask nor has
@@ -2521,6 +2607,8 @@ static BOOL springsContainer(NSView *view,GtkWidget *widget)
         }
         natural=MIN(natural,axis==0?maximumWidth:maximumHeight);
         gtk_constraint_guide_set_nat_size(guide,axis==0?MAX(minimumWidth,natural):0,axis==1?MAX(minimumHeight,natural):0);
+        GtkConstraintGuide *resisting=g_object_get_data(G_OBJECT(widget),axis==0?"appkit-resistance-h":"appkit-resistance-v");
+        if(resisting) gtk_constraint_guide_set_nat_size(resisting,axis==0?MAX(minimumWidth,natural):0,axis==1?MAX(minimumHeight,natural):0);
       }
     } else if ([view isKindOfClass:[NSPopUpButton class]]) {
       NSPopUpButton *popup = (id)view;
