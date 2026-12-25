@@ -186,6 +186,64 @@ int main(int argc, char **argv, char **env)
     && !g_strcmp0(gtk_entry_get_icon_name(GTK_ENTRY(optionsEntry),GTK_ENTRY_ICON_SECONDARY),"edit-clear-symbolic"),
     @"the entry has search and clear icons");
 
+  // Stack views from a xib, as a sidebar's form: aligned to the leading edge,
+  // with rows filling it where it hugs them harder than they hug their
+  // content (as Glyphs' info panel), and at their size with Interface
+  // Builder's default.
+  NSStackView *forms[2];
+  for (int i=0;i<2;i++) {
+    NSString *xib=[NSString stringWithFormat:@"<?xml version='1.0' encoding='utf-8'?>"
+      "<document type=\"com.apple.InterfaceBuilder3.Cocoa.XIB\" version=\"3.0\" toolsVersion=\"24765\" targetRuntime=\"MacOSX.Cocoa\" propertyAccessControl=\"none\" useAutolayout=\"YES\">"
+      "<dependencies><plugIn identifier=\"com.apple.InterfaceBuilder.CocoaPlugin\" version=\"24765\"/></dependencies><objects>"
+      "<customObject id=\"-2\" userLabel=\"File's Owner\" customClass=\"NSObject\"/>"
+      "<customObject id=\"-1\" userLabel=\"First Responder\" customClass=\"FirstResponder\"/>"
+      "<customObject id=\"-3\" userLabel=\"Application\" customClass=\"NSObject\"/>"
+      "<stackView distribution=\"fill\" orientation=\"vertical\" alignment=\"leading\" spacing=\"2\" horizontalStackHuggingPriority=\"%@\" verticalStackHuggingPriority=\"%@\" detachesHiddenViews=\"YES\" translatesAutoresizingMaskIntoConstraints=\"NO\" id=\"S1\">"
+      "<rect key=\"frame\" x=\"0.0\" y=\"0.0\" width=\"110\" height=\"42\"/><subviews>"
+      "<customView translatesAutoresizingMaskIntoConstraints=\"NO\" id=\"A1\"><rect key=\"frame\" x=\"0.0\" y=\"22\" width=\"60\" height=\"20\"/></customView>"
+      "<customView translatesAutoresizingMaskIntoConstraints=\"NO\" id=\"B1\"><rect key=\"frame\" x=\"0.0\" y=\"0.0\" width=\"60\" height=\"20\"/></customView>"
+      "</subviews><visibilityPriorities><integer value=\"1000\"/><integer value=\"1000\"/></visibilityPriorities>"
+      "<customSpacing><real value=\"3.4028234663852886e+38\"/><real value=\"3.4028234663852886e+38\"/></customSpacing>"
+      "</stackView></objects></document>", i==0?@"1000":@"249.99998474121094", i==0?@"1000":@"249.99998474121094"];
+    NSNib *nib=[[[NSNib alloc] initWithNibData:[xib dataUsingEncoding:NSUTF8StringEncoding] bundle:nil] autorelease];
+    NSArray *objects=nil;
+    CHECK([nib instantiateWithOwner:NSApp topLevelObjects:&objects], @"the form's xib loads");
+    forms[i]=nil;
+    for (id object in objects) if ([object isKindOfClass:[NSStackView class]]) forms[i]=object;
+    CHECK(forms[i] && [forms[i] alignment]==NSLayoutAttributeLeading, @"a xib's stack view keeps its alignment");
+    CHECK([forms[i] huggingPriorityForOrientation:NSLayoutConstraintOrientationHorizontal]==(i==0?1000:(float)249.99998474121094),
+      @"a xib's stack view keeps its hugging priority");
+    [content addSubview:forms[i]];
+    [[forms[i].leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:280+120*i] setActive:YES];
+    [[forms[i].widthAnchor constraintEqualToConstant:110] setActive:YES];
+    [[forms[i].topAnchor constraintEqualToAnchor:content.topAnchor constant:10] setActive:YES];
+    for (NSView *row in forms[i].arrangedSubviews) {
+      NSTextField *value=[[[NSTextField alloc] initWithFrame:NSMakeRect(0,0,40,16)] autorelease];
+      [value setStringValue:@"12"]; [value setEditable:NO]; [value setBezeled:NO]; [value setDrawsBackground:NO];
+      [value setTranslatesAutoresizingMaskIntoConstraints:NO];
+      [row addSubview:value];
+      [[value.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:2] setActive:YES];
+      [[value.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-2] setActive:YES];
+      [[value.topAnchor constraintEqualToAnchor:row.topAnchor] setActive:YES];
+      [[value.bottomAnchor constraintEqualToAnchor:row.bottomAnchor] setActive:YES];
+    }
+  }
+  setvbuf(stdout,NULL,_IONBF,0);
+  pump(.6);
+  peers=((GTK4NativeWindowDecorationView *)[content superview])->_nativeControls;
+  for (int i=0;i<2;i++) {
+    GtkWidget *formBox=[peers widgetForView:forms[i]];
+    CHECK(GTK_IS_BOX(formBox), @"a xib's stack view is a GtkBox");
+    graphene_rect_t boxBounds=bounds(formBox,formBox);
+    for (NSView *row in forms[i].arrangedSubviews) {
+      graphene_rect_t rowBounds=bounds([peers widgetForView:row],formBox);
+      printf("form %d: row %.0f wide at %.0f in a %.0f wide box\n",i,rowBounds.size.width,rowBounds.origin.x,boxBounds.size.width);
+      CHECK(fabs(rowBounds.origin.x)<1, @"leading alignment puts the rows at the leading edge");
+      if (i==0) CHECK(fabs(rowBounds.size.width-boxBounds.size.width)<1, @"rows fill a stack view that hugs them harder");
+      else CHECK(rowBounds.size.width<boxBounds.size.width-20, @"rows keep their size with the default hugging");
+    }
+  }
+
   [window close]; [window release]; [target release];
   printf("native stack view and search field tests passed\n");
   [pool release];

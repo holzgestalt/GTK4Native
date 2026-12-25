@@ -1163,7 +1163,9 @@ static NSArray *structure(NSView *view)
   if([view isKindOfClass:[NSStackView class]]) {
     NSStackView *stack=(id)view; NSEdgeInsets insets=stack.edgeInsets;
     NSMutableArray *items=[NSMutableArray arrayWithObjects:@(stack.orientation),@(stack.alignment),
-      @(stack.distribution),@(stack.spacing),@(insets.top),@(insets.left),@(insets.bottom),@(insets.right),nil];
+      @(stack.distribution),@(stack.spacing),@(insets.top),@(insets.left),@(insets.bottom),@(insets.right),
+      @([stack huggingPriorityForOrientation:NSLayoutConstraintOrientationHorizontal]),
+      @([stack huggingPriorityForOrientation:NSLayoutConstraintOrientationVertical]),nil];
     for(NSView *child in stack.arrangedSubviews) [items addObject:@([stack customSpacingAfterView:child])];
     return items;
   }
@@ -2037,6 +2039,13 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
   gtk_widget_set_hexpand(outer,horizontal && expands);
   gtk_widget_set_vexpand(outer,!horizontal && expands);
   GtkAlign cross=stackCrossAlign(stack);
+  // As in AppKit, the stack view hugs its views across at its hugging
+  // priority (just below a view's default when it has none): a view that
+  // hugs less fills the stack view across, as the rows of a form.
+  NSLayoutConstraintOrientation crossAxis=horizontal?NSLayoutConstraintOrientationVertical:NSLayoutConstraintOrientationHorizontal;
+  NSLayoutPriority stackHugging=[stack huggingPriorityForOrientation:crossAxis];
+  stackHugging=stackHugging<=0?NSLayoutPriorityDefaultLow-0.00001:MIN(stackHugging,NSLayoutPriorityRequired-1);
+  if (stackHugging>[child contentHuggingPriorityForOrientation:crossAxis]) cross=GTK_ALIGN_FILL;
   if (horizontal) gtk_widget_set_valign(outer,cross); else gtk_widget_set_halign(outer,cross);
   if (horizontal) gtk_widget_set_halign(outer,expands?GTK_ALIGN_FILL:GTK_ALIGN_START);
   else gtk_widget_set_valign(outer,expands?GTK_ALIGN_FILL:GTK_ALIGN_START);
