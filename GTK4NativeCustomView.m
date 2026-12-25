@@ -45,11 +45,29 @@ static void customMeasure(GtkWidget *widget, GtkOrientation orientation, int for
   if (minimumBaseline) *minimumBaseline=-1;
   if (naturalBaseline) *naturalBaseline=-1;
 }
+// GTK4_NATIVE_SHOW_ISLANDS=1 outlines every island in yellow, to show where
+// AppKit draws inside the GTK scene and how large each island is.
+static BOOL outlineIslands(void)
+{
+  static int outline=-1;
+  if (outline<0) outline=g_getenv("GTK4_NATIVE_SHOW_ISLANDS") && strcmp(g_getenv("GTK4_NATIVE_SHOW_ISLANDS"),"0");
+  return outline;
+}
 static void customSnapshot(GtkWidget *widget,GtkSnapshot *snapshot)
 {
-  [((GSAppKitWidget *)widget)->drawing snapshot:snapshot];
+  GTK4CustomDrawing *drawing=((GSAppKitWidget *)widget)->drawing;
+  [drawing snapshot:snapshot];
   for (GtkWidget *child=gtk_widget_get_first_child(widget);child;child=gtk_widget_get_next_sibling(child))
     gtk_widget_snapshot_child(widget,child,snapshot);
+  if (drawing->island && outlineIslands()) {
+    GskRoundedRect bounds;
+    float widths[4]={1,1,1,1};
+    GdkRGBA yellow={1,.85,0,1}, colors[4]={yellow,yellow,yellow,yellow};
+    // One point in, where split view dividers and the window's edge, which
+    // GTK draws over their neighbors, leave it visible.
+    gsk_rounded_rect_init_from_rect(&bounds,&GRAPHENE_RECT_INIT(1,1,MAX(0,gtk_widget_get_width(widget)-2),MAX(0,gtk_widget_get_height(widget)-2)),0);
+    gtk_snapshot_append_border(snapshot,&bounds,widths,colors);
+  }
 }
 static void customRoot(GtkWidget *widget)
 {
@@ -73,9 +91,13 @@ static void customDispose(GObject *object)
   while ((child=gtk_widget_get_first_child(GTK_WIDGET(object)))) gtk_widget_unparent(child);
   G_OBJECT_CLASS(gs_appkit_widget_parent_class)->dispose(object);
 }
+APPKIT_EXPORT void GSForgetNativeIsland(NSView *view) __attribute__((weak));
 static void customFinalize(GObject *object)
 {
-  [((GSAppKitWidget *)object)->drawing release];
+  GTK4CustomDrawing *drawing=((GSAppKitWidget *)object)->drawing;
+  // libs-gui keeps an island's layout, and the island with it, until told.
+  if (drawing->island && drawing->source && GSForgetNativeIsland) GSForgetNativeIsland(drawing->source);
+  [drawing release];
   G_OBJECT_CLASS(gs_appkit_widget_parent_class)->finalize(object);
 }
 static void gs_appkit_widget_class_init(GSAppKitWidgetClass *cls)

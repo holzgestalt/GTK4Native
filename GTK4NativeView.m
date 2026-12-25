@@ -510,6 +510,19 @@ static void setIsland(NSView *view,BOOL flag)
 {
   if(island(view)!=flag) objc_setAssociatedObject(view,&islandKey,flag?@YES:nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
+// Weak, so that the theme still loads with a libs-gui from before islands.
+APPKIT_EXPORT BOOL GSLayoutNativeIsland(NSView *view) __attribute__((weak));
+static char islandLaidOutKey;
+/* AppKit solves constraints in a pass from the window's content view down,
+   and GTK lays out that view, so the pass never reaches an island. After
+   GTK has placed an island, AppKit lays out what is inside it, from the
+   island's own constraints alone; autoresizing inside it needs none of this,
+   AppKit does it as the island's frame changes. */
+static void layoutIsland(NSView *view)
+{
+  objc_setAssociatedObject(view,&islandLaidOutKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+  if(GSLayoutNativeIsland) GSLayoutNativeIsland(view);
+}
 // Scroll and clip views keep their own adapters; their parts are not views
 // of their own to draw.
 static BOOL islandCapable(NSView *view)
@@ -2792,7 +2805,7 @@ static gboolean tabBarResynchronize(gpointer bridge)
         g_object_set_data_full(G_OBJECT(_widget),"appkit-reflected-frame",[[NSValue valueWithRect:_view.frame] retain],releaseObject);
       }
     }
-    NSMutableArray *pending=[NSMutableArray arrayWithObject:_view];
+    NSMutableArray *pending=[NSMutableArray arrayWithObject:_view], *islands=[NSMutableArray array];
     while(pending.count && !_invalidated) {
       NSView *parent=[pending objectAtIndex:0]; [pending removeObjectAtIndex:0];
       GtkWidget *nativeParent=[self widgetForView:parent]; if(!nativeParent) continue;
@@ -2812,11 +2825,14 @@ static gboolean tabBarResynchronize(gpointer bridge)
         NSRect frame=NSMakeRect(rect.origin.x/_scale,rect.origin.y/_scale,rect.size.width/_scale,rect.size.height/_scale);
         if([parent isKindOfClass:[NSScrollView class]]) frame.origin=child.frame.origin;
         else if(!parent.isFlipped) frame.origin.y=NSHeight(parent.bounds)-NSMaxY(frame);
+        BOOL resized=!NSEqualSizes(frame.size,child.frame.size);
         if(!NSEqualRects(frame,child.frame)) [child setFrame:frame];
+        if(island(child) && (resized || !objc_getAssociatedObject(child,&islandLaidOutKey))) [islands addObject:child];
         rememberReflectedFrame(child);
         g_object_set_data_full(G_OBJECT(native),"appkit-reflected-frame",[[NSValue valueWithRect:child.frame] retain],releaseObject);
       }
     }
+    for(NSView *view in islands) if(!_invalidated) layoutIsland(view);
   } @finally { _reflecting=NO; }
 }
 - (void)stepperChanged:(GtkWidget *)widget

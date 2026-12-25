@@ -7,7 +7,7 @@
 /* Layout that GTK owns, as in Glyphs' font window: a view with no layout of
    its own fills the placeholder it is the only view of; a split view's
    divider stops at a pane's largest size; and AppKit still lays out what is
-   inside an island, which GTK places. */
+   inside an island, which GTK places, by autoresizing and by constraints. */
 
 #define CHECK(value, message) NSCAssert((value), (message))
 
@@ -63,6 +63,19 @@ int main(int argc, char **argv)
     if (i==0) [item setAutoresizingMask:NSViewWidthSizable];
     [grid addSubview:item];
   }
+  // The second item is placed by constraints, as an arranged view of a
+  // stack view.
+  NSView *pinned=[[grid subviews] objectAtIndex:1];
+  [pinned setTranslatesAutoresizingMaskIntoConstraints:NO];
+  [grid addConstraints:@[
+    [NSLayoutConstraint constraintWithItem:pinned attribute:NSLayoutAttributeLeading relatedBy:NSLayoutRelationEqual
+      toItem:grid attribute:NSLayoutAttributeLeading multiplier:1 constant:4],
+    [NSLayoutConstraint constraintWithItem:grid attribute:NSLayoutAttributeTrailing relatedBy:NSLayoutRelationEqual
+      toItem:pinned attribute:NSLayoutAttributeTrailing multiplier:1 constant:4],
+    [NSLayoutConstraint constraintWithItem:pinned attribute:NSLayoutAttributeTop relatedBy:NSLayoutRelationEqual
+      toItem:grid attribute:NSLayoutAttributeTop multiplier:1 constant:10],
+    [NSLayoutConstraint constraintWithItem:pinned attribute:NSLayoutAttributeHeight relatedBy:NSLayoutRelationEqual
+      toItem:nil attribute:NSLayoutAttributeNotAnAttribute multiplier:1 constant:2]]];
   [detail addSubview:grid];
 
   [window makeKeyAndOrderFront:nil]; pump(1);
@@ -82,16 +95,19 @@ int main(int argc, char **argv)
   CHECK(GTK4NativeIsCustomView([peers widgetForView:grid]), @"the grid is an island");
   NSView *first=[[grid subviews] objectAtIndex:0];
   CHECK(NSWidth([first frame])==NSWidth([grid frame]), @"the island's item starts as wide as the island");
+  printf("grid %.0f wide, its constrained item %.0f wide\n",NSWidth([grid frame]),NSWidth([pinned frame]));
+  CHECK(NSWidth([pinned frame])==NSWidth([grid frame])-8, @"the island's constrained item starts as wide as its constraints say");
 
   // Drag the divider past the sidebar's largest width.
   GtkWidget *paned=nativeSplit;
   CHECK(GTK_IS_PANED(paned), @"the inner split view is a GtkPaned");
   gtk_paned_set_position(GTK_PANED(paned),260); pump(2);
-  printf("divider at %d, sidebar %.0f wide, grid %.0f wide, its item %.0f wide\n",gtk_paned_get_position(GTK_PANED(paned)),
-    NSWidth([sidebar frame]),NSWidth([grid frame]),NSWidth([first frame]));
+  printf("divider at %d, sidebar %.0f wide, grid %.0f wide, its item %.0f wide, its constrained item %.0f wide\n",
+    gtk_paned_get_position(GTK_PANED(paned)),NSWidth([sidebar frame]),NSWidth([grid frame]),NSWidth([first frame]),NSWidth([pinned frame]));
   CHECK(gtk_paned_get_position(GTK_PANED(paned))==180, @"the divider stops at the sidebar's largest width");
   CHECK(NSWidth([sidebar frame])==180, @"AppKit's sidebar is as wide as GTK's");
   CHECK(NSWidth([first frame])==NSWidth([grid frame]), @"AppKit lays out what is inside an island");
+  CHECK(NSWidth([pinned frame])==NSWidth([grid frame])-8, @"AppKit solves the constraints inside an island");
 
   printf("layout tests passed\n");
   [pool release];
