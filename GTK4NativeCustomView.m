@@ -26,6 +26,9 @@
   // content's does, so that AppKit hit-tests it.
   BOOL island;
   NSSize preferredSize;
+  NSSize minimumSize;
+  NSSize lastPlacement;
+  CGFloat baseline;
 }
 - (void)snapshot:(GtkSnapshot *)snapshot;
 - (void)deliver:(NSArray *)request;
@@ -41,9 +44,18 @@ static void customMeasure(GtkWidget *widget, GtkOrientation orientation, int for
 {
   GTK4CustomDrawing *drawing=((GSAppKitWidget *)widget)->drawing;
   CGFloat value=orientation==GTK_ORIENTATION_HORIZONTAL?drawing->preferredSize.width:drawing->preferredSize.height;
-  *minimum=0; *natural=MAX(0,lround(value*drawing->scale));
+  CGFloat lower=orientation==GTK_ORIENTATION_HORIZONTAL?drawing->minimumSize.width:drawing->minimumSize.height;
+  *minimum=MAX(0,ceil(lower*drawing->scale-.001));
+  *natural=MAX(*minimum,lround(value*drawing->scale));
   if (minimumBaseline) *minimumBaseline=-1;
   if (naturalBaseline) *naturalBaseline=-1;
+  if (orientation==GTK_ORIENTATION_VERTICAL && drawing->baseline>0) {
+    int baseline=lround(drawing->baseline*drawing->scale);
+    if (baseline<=*natural) {
+      if (naturalBaseline) *naturalBaseline=baseline;
+      if (minimumBaseline) *minimumBaseline=MIN(baseline,*minimum);
+    }
+  }
 }
 // GTK4_NATIVE_SHOW_ISLANDS=1 outlines every island in yellow, to show where
 // AppKit draws inside the GTK scene and how large each island is.
@@ -264,6 +276,7 @@ void GTK4NativeCustomViewSetScale(GtkWidget *widget,CGFloat scale)
   GTK4CustomDrawing *drawing=((GSAppKitWidget *)widget)->drawing;
   if(fabs(drawing->scale-scale)<.001) return;
   drawing->scale=scale; drawing->dirty=drawing->source.bounds; drawing->bitmapViewport=NSZeroRect;
+  if (drawing->island) gtk_widget_queue_resize(widget);
   gtk_widget_queue_draw(widget);
 }
 GtkWidget *GTK4NativeCustomViewNew(NSView *view,CGFloat scale)
@@ -323,6 +336,7 @@ GtkWidget *GTK4NativeIslandViewNew(NSView *view,CGFloat scale)
   GtkWidget *widget=GTK4NativeCustomViewNew(view,scale);
   GTK4CustomDrawing *drawing=((GSAppKitWidget *)widget)->drawing;
   drawing->island=YES;
+  GTK4NativeUpdateIsland(widget,NO);
   if(!drawing->input) {
     drawing->input=gtk_im_multicontext_new(); gtk_im_context_set_client_widget(drawing->input,widget);
     g_signal_connect(drawing->input,"commit",G_CALLBACK(commit),drawing);
@@ -332,6 +346,35 @@ GtkWidget *GTK4NativeIslandViewNew(NSView *view,CGFloat scale)
   gtk_widget_add_controller(widget,scroll);
   gtk_widget_set_focusable(widget,TRUE);
   return widget;
+}
+// Keep compatibility with older libs-gui installations.
+APPKIT_EXPORT BOOL GSUpdateNativeIsland(NSView *, BOOL, NSSize *, NSSize *, CGFloat *) __attribute__((weak));
+APPKIT_EXPORT BOOL GSLayoutNativeIsland(NSView *) __attribute__((weak));
+
+void GTK4NativeUpdateIsland(GtkWidget *widget, BOOL placed)
+{
+  if (g_main_depth()>0 || !GTK4NativeIsCustomView(widget)) return;
+  GTK4CustomDrawing *drawing=((GSAppKitWidget *)widget)->drawing;
+  if (!drawing->island) return;
+  NSView *view=drawing->source;
+  if (!GSUpdateNativeIsland) {
+    if (placed && GSLayoutNativeIsland && !NSEqualSizes(drawing->lastPlacement,view.bounds.size)) {
+      drawing->lastPlacement=view.bounds.size;
+      GSLayoutNativeIsland(view);
+    }
+    return;
+  }
+  NSSize minimum, natural;
+  CGFloat baseline;
+  BOOL laidOut=GSUpdateNativeIsland(view,placed,&minimum,&natural,&baseline);
+  if (!NSEqualSizes(minimum,drawing->minimumSize) || !NSEqualSizes(natural,drawing->preferredSize)
+      || baseline!=drawing->baseline) {
+    drawing->minimumSize=minimum;
+    drawing->preferredSize=natural;
+    drawing->baseline=baseline;
+    gtk_widget_queue_resize(widget);
+  }
+  if (laidOut) GTK4NativeCustomViewInvalidate(widget,view.bounds);
 }
 void GTK4NativeWindowContentDetach(GtkWidget *widget)
 {

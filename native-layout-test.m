@@ -11,6 +11,26 @@
 
 #define CHECK(value, message) NSCAssert((value), (message))
 
+@interface IslandItem : NSView
+{
+@public
+  CGFloat preferredWidth;
+  NSUInteger layouts;
+}
+@end
+
+@implementation IslandItem
+- (NSSize)intrinsicContentSize
+{
+  return NSMakeSize(preferredWidth,NSViewNoIntrinsicMetric);
+}
+- (void)layout
+{
+  layouts++;
+  [super layout];
+}
+@end
+
 static void pump(double seconds)
 {
   NSDate *end = [NSDate dateWithTimeIntervalSinceNow:seconds];
@@ -59,13 +79,15 @@ int main(int argc, char **argv)
   NSView *grid=[[[NSView alloc] initWithFrame:NSMakeRect(0,0,259,340)] autorelease];
   [grid setAutoresizingMask:NSViewWidthSizable|NSViewHeightSizable];
   for (int i=0;i<120;i++) {
-    NSView *item=[[[NSView alloc] initWithFrame:NSMakeRect(0,i*2,259,2)] autorelease];
+    Class itemClass=i==1 ? [IslandItem class] : [NSView class];
+    NSView *item=[[[itemClass alloc] initWithFrame:NSMakeRect(0,i*2,259,2)] autorelease];
     if (i==0) [item setAutoresizingMask:NSViewWidthSizable];
     [grid addSubview:item];
   }
   // The second item is placed by constraints, as an arranged view of a
   // stack view.
-  NSView *pinned=[[grid subviews] objectAtIndex:1];
+  IslandItem *pinned=[[grid subviews] objectAtIndex:1];
+  pinned->preferredWidth=100;
   [pinned setTranslatesAutoresizingMaskIntoConstraints:NO];
   [grid addConstraints:@[
     [NSLayoutConstraint constraintWithItem:pinned attribute:NSLayoutAttributeLeading relatedBy:NSLayoutRelationEqual
@@ -108,6 +130,36 @@ int main(int argc, char **argv)
   CHECK(NSWidth([sidebar frame])==180, @"AppKit's sidebar is as wide as GTK's");
   CHECK(NSWidth([first frame])==NSWidth([grid frame]), @"AppKit lays out what is inside an island");
   CHECK(NSWidth([pinned frame])==NSWidth([grid frame])-8, @"AppKit solves the constraints inside an island");
+
+  // The island's allocation stays fixed while its internal constraints change.
+  GtkWidget *nativeGrid=[peers widgetForView:grid];
+  CGFloat gridWidth=NSWidth(grid.frame);
+  NSLayoutConstraint *leading=[grid.constraints objectAtIndex:0];
+  leading.constant=18;
+  [window layoutIfNeeded]; pump(.3);
+  CHECK(NSWidth(pinned.frame)==gridWidth-22, @"a changed inset lays out an island without resizing it");
+
+  NSLayoutConstraint *width=[pinned.widthAnchor constraintGreaterThanOrEqualToConstant:80];
+  [width setActive:YES]; pump(.3);
+  int minimum, natural;
+  gtk_widget_measure(nativeGrid,GTK_ORIENTATION_HORIZONTAL,-1,&minimum,&natural,NULL,NULL);
+  printf("island minimum %d, natural %d, allocated %.0f\n",minimum,natural,gridWidth);
+  CHECK(minimum==102 && natural==122, @"GTK measures the required width and the intrinsic width with both insets");
+  pinned->preferredWidth=140;
+  [pinned invalidateIntrinsicContentSize]; pump(.3);
+  gtk_widget_measure(nativeGrid,GTK_ORIENTATION_HORIZONTAL,-1,&minimum,&natural,NULL,NULL);
+  CHECK(minimum==102 && natural==162, @"an intrinsic size change updates the island's natural size");
+  width.priority=750; pump(.3);
+  gtk_widget_measure(nativeGrid,GTK_ORIENTATION_HORIZONTAL,-1,&minimum,&natural,NULL,NULL);
+  CHECK(minimum==22 && natural==162, @"an optional width does not raise GTK's minimum");
+  [width setActive:NO]; pump(.3);
+  CHECK([peers widgetForView:grid]==nativeGrid && NSWidth(grid.frame)==gridWidth,
+    @"changing island constraints keeps the widget and allocation");
+  NSUInteger before=pinned->layouts;
+  [pinned setNeedsLayout:YES]; pump(.3);
+  CHECK(pinned->layouts==before+1, @"a dirty descendant gets one layout pass");
+  pump(.3);
+  CHECK(pinned->layouts==before+1, @"an idle island stays clean");
 
   printf("layout tests passed\n");
   [pool release];

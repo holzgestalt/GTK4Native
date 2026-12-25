@@ -21,6 +21,20 @@
 { *value=string; return YES; }
 @end
 
+@interface FrameDocument : NSView
+@end
+@implementation FrameDocument
+- (void)setFrame:(NSRect)frame
+{
+  [super setFrame:frame];
+  [self.subviews.firstObject setFrameOrigin:NSMakePoint(7,11)];
+}
+- (void)setFrameSize:(NSSize)size
+{
+  [self setFrame:NSMakeRect(NSMinX(self.frame),NSMinY(self.frame),size.width,size.height)];
+}
+@end
+
 static long asks;
 static IMP supports;
 static BOOL countedAsk(id self, SEL _cmd, NSView *view)
@@ -107,12 +121,32 @@ int main(int argc, char **argv)
   [window makeFirstResponder:nil];
   NSScrollView *scroll=[[[NSScrollView alloc] initWithFrame:NSMakeRect(150,40,140,110)] autorelease];
   [scroll setHasVerticalScroller:YES];
+  // Framework containers also override both frame setters. Keep their adapters.
+  NSBox *box=[[[NSBox alloc] initWithFrame:NSMakeRect(0,0,120,150)] autorelease];
+  [scroll setDocumentView:box];
+  CHECK([GTK4NativeView supportsView:box], @"a standard box document stays native");
+  // Even a small document that places its own items keeps them in one island.
+  FrameDocument *document=[[[FrameDocument alloc] initWithFrame:NSMakeRect(0,0,120,150)] autorelease];
+  NSTextField *label=[[[NSTextField alloc] initWithFrame:NSMakeRect(0,0,60,24)] autorelease];
+  [document addSubview:label];
+  [scroll setDocumentView:document];
+  [right addSubview:scroll];
+  [document setFrameSize:NSMakeSize(120,160)];
+  pump(.5);
+  CHECK(GTK4NativeIsCustomView([peers widgetForView:document]), @"the document is one island");
+  CHECK([peers widgetForView:label]==NULL, @"the document owns its items");
+  CHECK(NSEqualPoints(label.frame.origin,NSMakePoint(7,11)), @"the document's item frame survives GTK placement");
+  CHECK([peers widgetForView:plain]==nativePlain, @"the sidebar stays native");
+  [scroll removeFromSuperview];
   NSView *grid=[[[NSView alloc] initWithFrame:NSMakeRect(0,0,120,1500)] autorelease];
   for (int i=0;i<150;i++) {
     NSView *item=[[[NSView alloc] initWithFrame:NSMakeRect(0,i*10,120,10)] autorelease];
     NSTextField *name=[[[NSTextField alloc] initWithFrame:NSMakeRect(0,0,60,10)] autorelease];
     [name setFormatter:[[LabelFormatter new] autorelease]];
     [item addSubview:name];
+    [name setTranslatesAutoresizingMaskIntoConstraints:NO];
+    [[name.leadingAnchor constraintEqualToAnchor:item.leadingAnchor constant:8] setActive:YES];
+    [[name.widthAnchor constraintEqualToConstant:50] setActive:YES];
     [item addSubview:[[[NSView alloc] initWithFrame:NSMakeRect(60,0,60,10)] autorelease]];
     [grid addSubview:item];
   }
@@ -121,6 +155,23 @@ int main(int argc, char **argv)
   pump(.5);
   CHECK(GTK4NativeIsCustomView([peers widgetForView:grid]), @"a grid of many items is drawn by AppKit");
   CHECK([peers widgetForView:[[grid subviews] objectAtIndex:0]]==NULL, @"its items have no widgets");
+  // The items have independent constraints. The grid keeps its document
+  // extent and only the visible items need a layout pass.
+  NSView *visibleItem=nil;
+  for (NSView *item in grid.subviews) {
+    if (NSIntersectsRect(grid.visibleRect,item.frame)) {
+      visibleItem=item;
+      break;
+    }
+  }
+  CHECK(visibleItem!=nil, @"a grid item is visible");
+  NSView *name=visibleItem.subviews[0];
+  CHECK(NSMinX(name.frame)==8 && NSWidth(name.frame)==50, @"the visible item lays out its own label");
+  NSLayoutConstraint *inset=visibleItem.constraints[0];
+  inset.constant=12;
+  pump(.3);
+  CHECK(NSMinX(name.frame)==12, @"changing a visible item's inset invalidates its own layout");
+  CHECK(NSHeight(grid.frame)==1500, @"the item's constraints leave the grid's document extent alone");
   Class bridge=[GTK4NativeView class];
   supports=method_setImplementation(class_getClassMethod(bridge,@selector(supportsView:)),(IMP)countedAsk);
   [peers update];

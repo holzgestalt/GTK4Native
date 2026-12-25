@@ -559,19 +559,6 @@ static void setIsland(NSView *view,BOOL flag)
 {
   if(island(view)!=flag) objc_setAssociatedObject(view,&islandKey,flag?@YES:nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
-// Weak, so that the theme still loads with a libs-gui from before islands.
-APPKIT_EXPORT BOOL GSLayoutNativeIsland(NSView *view) __attribute__((weak));
-static char islandLaidOutKey;
-/* AppKit solves constraints in a pass from the window's content view down,
-   and GTK lays out that view, so the pass never reaches an island. After
-   GTK has placed an island, AppKit lays out what is inside it, from the
-   island's own constraints alone; autoresizing inside it needs none of this,
-   AppKit does it as the island's frame changes. */
-static void layoutIsland(NSView *view)
-{
-  objc_setAssociatedObject(view,&islandLaidOutKey,@YES,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-  if(GSLayoutNativeIsland) GSLayoutNativeIsland(view);
-}
 // Scroll and clip views keep their own adapters; their parts are not views
 // of their own to draw.
 static BOOL islandCapable(NSView *view)
@@ -1294,6 +1281,14 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
   if ([view respondsToSelector:@selector(gtk4NativeWidget)]) return YES;
   if ([view isKindOfClass:[NSTableView class]] && g_strcmp0(g_getenv("GTK4_NATIVE_TABLES"),"0")==0) return NO;
   if (drawingLeaf(view)) return YES;
+  // An application document that handles both frame changes and resizing
+  // can place its own items. Framework containers have their own adapters.
+  if ([view.superview isKindOfClass:[NSClipView class]] && !view.constraints.count
+      && ![view isKindOfClass:[NSControl class]] && GTK4NativeCanWrapView(view)
+      && class_getMethodImplementation(view.class,@selector(setFrame:))
+         != class_getMethodImplementation([NSView class],@selector(setFrame:))
+      && class_getMethodImplementation(view.class,@selector(setFrameSize:))
+         != class_getMethodImplementation([NSView class],@selector(setFrameSize:))) return NO;
   // A view with very many subviews, as a grid of items, is drawn by AppKit,
   // which draws only what is visible. As GTK widgets, every one of them
   // would be laid out and checked again at each update of the window. The
@@ -2393,7 +2388,12 @@ static BOOL springsContainer(NSView *view,GtkWidget *widget)
       int thickness=MAX(1,lround((ruler.ruleThickness+ruler.reservedThicknessForMarkers+ruler.reservedThicknessForAccessoryView)*_scale));
       gtk_widget_set_size_request(widget,ruler.orientation==NSVerticalRuler?thickness:-1,ruler.orientation==NSHorizontalRuler?thickness:-1);
     }
-    if (GTK4NativeIsCustomView(widget)) continue;
+    if (GTK4NativeIsCustomView(widget)) {
+      // AppKit runs after GTK's frame, including for a pane that is itself
+      // an island. An unmapped island can still publish its size request.
+      GTK4NativeUpdateIsland(widget,gtk_widget_get_mapped(widget));
+      continue;
+    }
     if ([view isKindOfClass:[GSTabBar class]]) { [self synchronizeTabBar:(GSTabBar *)view widget:widget]; continue; }
     if ([view isKindOfClass:[NSSplitView class]]) {
       NSSplitView *split=(id)view;
@@ -2902,11 +2902,11 @@ static gboolean tabBarResynchronize(gpointer bridge)
         g_object_set_data_full(G_OBJECT(_widget),"appkit-reflected-frame",[[NSValue valueWithRect:_view.frame] retain],releaseObject);
       }
     }
-    NSMutableArray *pending=[NSMutableArray arrayWithObject:_view], *islands=[NSMutableArray array];
+    NSMutableArray *pending=[NSMutableArray arrayWithObject:_view];
     while(pending.count && !_invalidated) {
       NSView *parent=[pending objectAtIndex:0]; [pending removeObjectAtIndex:0];
       GtkWidget *nativeParent=[self widgetForView:parent]; if(!nativeParent) continue;
-      if([parent isKindOfClass:[NSTableView class]]) continue;
+      if(island(parent) || [parent isKindOfClass:[NSTableView class]]) continue;
       NSArray *children=[parent isKindOfClass:[NSScrollView class]]
         ? ([(NSScrollView *)parent documentView]?@[[ (NSScrollView *)parent documentView]]:@[])
         : GTK4NativeChildrenForView(parent);
@@ -2922,14 +2922,11 @@ static gboolean tabBarResynchronize(gpointer bridge)
         NSRect frame=NSMakeRect(rect.origin.x/_scale,rect.origin.y/_scale,rect.size.width/_scale,rect.size.height/_scale);
         if([parent isKindOfClass:[NSScrollView class]]) frame.origin=child.frame.origin;
         else if(!parent.isFlipped) frame.origin.y=NSHeight(parent.bounds)-NSMaxY(frame);
-        BOOL resized=!NSEqualSizes(frame.size,child.frame.size);
         if(!NSEqualRects(frame,child.frame)) [child setFrame:frame];
-        if(island(child) && (resized || !objc_getAssociatedObject(child,&islandLaidOutKey))) [islands addObject:child];
         rememberReflectedFrame(child);
         g_object_set_data_full(G_OBJECT(native),"appkit-reflected-frame",[[NSValue valueWithRect:child.frame] retain],releaseObject);
       }
     }
-    for(NSView *view in islands) if(!_invalidated) layoutIsland(view);
   } @finally { _reflecting=NO; }
 }
 - (void)stepperChanged:(GtkWidget *)widget
