@@ -161,6 +161,66 @@ int main(int argc, char **argv)
   pump(.3);
   CHECK(pinned->layouts==before+1, @"an idle island stays clean");
 
+  // Glyphs' sidebar: a filter panel that hugs its search field, an outline
+  // below it that takes the rest of the pane, and a bar at the bottom. The
+  // panel's container is as tall as the field's constraints make it, even
+  // with two of them contradicting each other (one is left out, as in
+  // AppKit).
+  NSWindow *sideWindow=[[NSWindow alloc] initWithContentRect:NSMakeRect(100,100,300,600)
+    styleMask:NSTitledWindowMask|NSResizableWindowMask backing:NSBackingStoreBuffered defer:NO];
+  NSView *pane=[[[NSView alloc] initWithFrame:NSMakeRect(0,0,300,600)] autorelease];
+  [pane setTranslatesAutoresizingMaskIntoConstraints:NO];
+  [[sideWindow contentView] addSubview:pane];
+  NSVisualEffectView *panel=[[[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0,520,300,80)] autorelease];
+  NSSearchField *search=[[[NSSearchField alloc] initWithFrame:NSMakeRect(9,527,282,24)] autorelease];
+  NSScrollView *outline=[[[NSScrollView alloc] initWithFrame:NSMakeRect(0,33,300,487)] autorelease];
+  [outline setHasVerticalScroller:YES];
+  [outline setDocumentView:[[[NSView alloc] initWithFrame:NSMakeRect(0,0,280,90)] autorelease]];
+  NSView *bar=[[[NSView alloc] initWithFrame:NSMakeRect(0,0,300,33)] autorelease];
+  NSButton *add=[[[NSButton alloc] initWithFrame:NSMakeRect(6,5,20,19)] autorelease];
+  [add setTitle:@"+"];
+  for (NSView *view in @[panel,search,outline,bar,add]) [view setTranslatesAutoresizingMaskIntoConstraints:NO];
+  [panel addSubview:search]; [bar addSubview:add];
+  [pane addSubview:panel]; [pane addSubview:outline]; [pane addSubview:bar];
+  NSView *sideContent=[sideWindow contentView];
+  [NSLayoutConstraint activateConstraints:@[
+    [pane.leadingAnchor constraintEqualToAnchor:sideContent.leadingAnchor],
+    [pane.trailingAnchor constraintEqualToAnchor:sideContent.trailingAnchor],
+    [pane.topAnchor constraintEqualToAnchor:sideContent.topAnchor],
+    [pane.bottomAnchor constraintEqualToAnchor:sideContent.bottomAnchor],
+    [panel.topAnchor constraintEqualToAnchor:pane.topAnchor],
+    [panel.leadingAnchor constraintEqualToAnchor:pane.leadingAnchor],
+    [panel.trailingAnchor constraintEqualToAnchor:pane.trailingAnchor],
+    [outline.topAnchor constraintEqualToAnchor:panel.bottomAnchor],
+    [outline.leadingAnchor constraintEqualToAnchor:pane.leadingAnchor],
+    [outline.trailingAnchor constraintEqualToAnchor:pane.trailingAnchor],
+    [bar.topAnchor constraintEqualToAnchor:outline.bottomAnchor],
+    [bar.leadingAnchor constraintEqualToAnchor:pane.leadingAnchor],
+    [bar.trailingAnchor constraintEqualToAnchor:pane.trailingAnchor],
+    [bar.bottomAnchor constraintEqualToAnchor:pane.bottomAnchor],
+    [search.leadingAnchor constraintEqualToAnchor:panel.leadingAnchor constant:9],
+    [panel.trailingAnchor constraintEqualToAnchor:search.trailingAnchor constant:9],
+    [search.topAnchor constraintEqualToAnchor:panel.topAnchor constant:8],
+    [panel.bottomAnchor constraintEqualToAnchor:search.bottomAnchor constant:6],
+    [search.topAnchor constraintEqualToAnchor:panel.topAnchor constant:51],
+    [add.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:6],
+    [add.topAnchor constraintEqualToAnchor:bar.topAnchor constant:5],
+    [bar.bottomAnchor constraintEqualToAnchor:add.bottomAnchor constant:5],
+    [add.heightAnchor constraintEqualToConstant:19]]];
+  [sideWindow makeKeyAndOrderFront:nil]; pump(1);
+  GTK4NativeControls *sidePeers=((GTK4NativeWindowDecorationView *)[sideContent superview])->_nativeControls;
+  GtkWidget *nativePane=[sidePeers widgetForView:pane];
+  graphene_rect_t panelBounds, searchBounds, outlineBounds;
+  CHECK(nativePane && gtk_widget_compute_bounds([sidePeers widgetForView:panel],nativePane,&panelBounds)
+    && gtk_widget_compute_bounds([sidePeers widgetForView:search],nativePane,&searchBounds)
+    && gtk_widget_compute_bounds([sidePeers widgetForView:outline],nativePane,&outlineBounds), @"the sidebar is native");
+  printf("sidebar %d tall: panel %.0f tall with the search field at %.0f, outline %.0f tall\n",gtk_widget_get_height(nativePane),
+    panelBounds.size.height,searchBounds.origin.y,outlineBounds.size.height);
+  CHECK(panelBounds.size.height<searchBounds.size.height+60, @"the filter panel hugs its search field");
+  CHECK(searchBounds.origin.y-panelBounds.origin.y<=52, @"the search field is at the top of its panel");
+  CHECK(outlineBounds.size.height>gtk_widget_get_height(nativePane)-150, @"the outline takes the rest of the sidebar");
+  [sideWindow close];
+
   printf("layout tests passed\n");
   [pool release];
   return 0;

@@ -99,6 +99,11 @@ typedef struct {
   GPtrArray *mergedOrder;
   id<GTK4CSSolver> solver;
   gboolean rtl;
+  /* The priorities of the solve's own constraints between natural and
+     container sizes, while recording: the levels at which a container may
+     resist growing (see growthPriority()). */
+  GArray *priorities;
+  gboolean recording;
 } Solve;
 
 /* A constraint whose target or source is not a child. GtkConstraint does not
@@ -235,6 +240,8 @@ static void addExpression(Solve *solve,id expression,GtkConstraintRelation relat
   }
   [solve->solver addConstraint:constraint];
   [constraint release];
+  if(solve->recording && priority>NaturalPriority && priority<ContainerPriority)
+    g_array_append_val(solve->priorities,priority);
 }
 
 static void addValue(Solve *solve,id variable,GtkConstraintRelation relation,double value,double priority)
@@ -275,6 +282,7 @@ static BOOL solveLayout(GTK4NativeAutoLayout *self,GtkWidget *widget,Solve *solv
   solve->container=(Item){NULL,nil,nil,newVariable(),newVariable()};
   solve->solver=[[[SolverClass alloc] init] autorelease];
   [solve->solver enablePriorityLevels];
+  solve->priorities=g_array_new(FALSE,FALSE,sizeof(double));
   collectMerged(self,widget,solve->merged,solve->mergedOrder);
   guint layouts=1+solve->mergedOrder->len;
 
@@ -307,6 +315,7 @@ static BOOL solveLayout(GTK4NativeAutoLayout *self,GtkWidget *widget,Solve *solv
     [solve->solver beginUpdates];
     addValue(solve,solve->container.width,GTK_CONSTRAINT_RELATION_GE,0,RequiredPriority);
     addValue(solve,solve->container.height,GTK_CONSTRAINT_RELATION_GE,0,RequiredPriority);
+    solve->recording=TRUE;
     for(guint l=0;l<layouts;l++) {
     GtkWidget *container=widget;
     GTK4NativeAutoLayout *layout=solveLayoutAt(self,solve,l,&container);
@@ -322,6 +331,17 @@ static BOOL solveLayout(GTK4NativeAutoLayout *self,GtkWidget *widget,Solve *solv
       addValue(solve,item->height,GTK_CONSTRAINT_RELATION_GE,minimum.height,RequiredPriority);
       addValue(solve,item->width,GTK_CONSTRAINT_RELATION_EQ,natural.width,NaturalPriority);
       addValue(solve,item->height,GTK_CONSTRAINT_RELATION_EQ,natural.height,NaturalPriority);
+      // As in AppKit, where a container's constraints are part of its
+      // parent's solve, a container that hugs its content grows past its
+      // natural size only above the priority that holds its content.
+      if(isAutoLayout(child)) {
+        int growth[2]={GPOINTER_TO_INT(g_object_get_data(G_OBJECT(child),"appkit-growth-h")),
+          GPOINTER_TO_INT(g_object_get_data(G_OBJECT(child),"appkit-growth-v"))};
+        if(growth[0]>NaturalPriority*1000)
+          addValue(solve,item->width,GTK_CONSTRAINT_RELATION_LE,natural.width,growth[0]/1000.0);
+        if(growth[1]>NaturalPriority*1000)
+          addValue(solve,item->height,GTK_CONSTRAINT_RELATION_LE,natural.height,growth[1]/1000.0);
+      }
     }
     for(guint i=0;i<layout->guides->len;i++) {
       GtkConstraintGuide *guide=g_ptr_array_index(layout->guides,i);
@@ -359,6 +379,7 @@ static BOOL solveLayout(GTK4NativeAutoLayout *self,GtkWidget *widget,Solve *solv
       addExpression(solve,expression,gtk_constraint_get_relation(constraint),priority);
     }
     }
+    solve->recording=FALSE;
     if(width>=0) addValue(solve,solve->container.width,GTK_CONSTRAINT_RELATION_EQ,width,widthPriority);
     if(height>=0) addValue(solve,solve->container.height,GTK_CONSTRAINT_RELATION_EQ,height,heightPriority);
     [solve->solver endUpdates];
@@ -374,7 +395,8 @@ static void solveFree(Solve *solve)
   if(solve->storage) g_array_free(solve->storage,TRUE);
   if(solve->merged) g_hash_table_destroy(solve->merged);
   if(solve->mergedOrder) g_ptr_array_unref(solve->mergedOrder);
-  solve->items=NULL; solve->storage=NULL; solve->merged=NULL; solve->mergedOrder=NULL;
+  if(solve->priorities) g_array_free(solve->priorities,TRUE);
+  solve->items=NULL; solve->storage=NULL; solve->merged=NULL; solve->mergedOrder=NULL; solve->priorities=NULL;
 }
 
 static BOOL solveWithFallback(GTK4NativeAutoLayout *self,GtkWidget *widget,Solve *solve,
@@ -392,27 +414,75 @@ static BOOL solveWithFallback(GTK4NativeAutoLayout *self,GtkWidget *widget,Solve
   return solveLayout(self,widget,solve,width,widthPriority,height,heightPriority,YES);
 }
 
+static gint compareDoubles(gconstpointer a,gconstpointer b)
+{
+  double x=*(const double *)a, y=*(const double *)b;
+  return x<y?-1:x>y?1:0;
+}
+
+/* The lowest priority at which the container can grow past its natural
+   size along an axis: the priority of what holds its content, as a text
+   field's hugging. Growing it is suggested just above each level that its
+   constraints use, and the lowest one at which it grows is the one. */
+static double growthPriority(GTK4NativeAutoLayout *self,GtkWidget *widget,BOOL horizontal,
+  double opposite,double natural,GArray *priorities)
+{
+  g_array_sort(priorities,compareDoubles);
+  GArray *levels=g_array_new(FALSE,FALSE,sizeof(double));
+  double level=NaturalPriority;
+  g_array_append_val(levels,level);
+  for(guint i=0;i<priorities->len;i++) {
+    level=g_array_index(priorities,double,i);
+    if(level>g_array_index(levels,double,levels->len-1)+1e-9) g_array_append_val(levels,level);
+  }
+  double target=natural+MAX(100,natural);
+  guint low=0, high=levels->len;
+  while(low<high) {
+    guint middle=(low+high)/2;
+    double above=g_array_index(levels,double,middle)+0.0005;
+    Solve solve={0};
+    BOOL grew=NO;
+    if(solveLayout(self,widget,&solve,horizontal?target:opposite,horizontal?above:ContainerPriority,
+        horizontal?opposite:target,horizontal?ContainerPriority:above,NO))
+      grew=[(horizontal?solve.container.width:solve.container.height) value]>=target-0.5;
+    solveFree(&solve);
+    if(grew) high=middle; else low=middle+1;
+  }
+  double result=low<levels->len?g_array_index(levels,double,low):999;
+  g_array_free(levels,TRUE);
+  return MIN(result,999);
+}
+
 static void autoLayoutMeasure(GtkLayoutManager *manager,GtkWidget *widget,GtkOrientation orientation,int forSize,
   int *minimum,int *natural,int *minimumBaseline,int *naturalBaseline)
 {
   GTK4NativeAutoLayout *self=(GTK4NativeAutoLayout *)manager;
   BOOL horizontal=orientation==GTK_ORIENTATION_HORIZONTAL;
   double results[2]={0,0};
+  double growth=NaturalPriority;
   @autoreleasepool {
     int nibSize=GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget),horizontal?"appkit-natural-width":"appkit-natural-height"));
+    GArray *priorities=NULL;
+    double opposite=forSize>0?forSize:-1;
     for(int pass=0;pass<2;pass++) {
       // Pass 0 shrinks the container above every soft constraint; pass 1
       // asks for the natural size below them.
       double priority=pass==0?ContainerPriority:nibSize>0?NibSizePriority:ShrinkPriority;
       double size=pass==1?nibSize:0;
-      double opposite=forSize>0?forSize:-1;
       Solve solve={0};
       if(solveWithFallback(self,widget,&solve,horizontal?size:opposite,horizontal?priority:ContainerPriority,
-          horizontal?opposite:size,horizontal?ContainerPriority:priority))
+          horizontal?opposite:size,horizontal?ContainerPriority:priority)) {
         results[pass]=[(horizontal?solve.container.width:solve.container.height) value];
+        if(pass==1 && solve.priorities->len) { priorities=solve.priorities; solve.priorities=NULL; }
+      }
       solveFree(&solve);
     }
+    if(priorities) {
+      growth=growthPriority(self,widget,horizontal,opposite,MAX(results[0],results[1]),priorities);
+      g_array_free(priorities,TRUE);
+    }
   }
+  g_object_set_data(G_OBJECT(widget),horizontal?"appkit-growth-h":"appkit-growth-v",GINT_TO_POINTER((int)lround(growth*1000)));
   int minimumValue=MAX(0,(int)ceil(results[0]-0.001));
   if(minimum) *minimum=minimumValue;
   if(natural) *natural=MAX(minimumValue,(int)ceil(results[1]-0.001));
@@ -436,13 +506,15 @@ static GArray *allocationInput(GTK4NativeAutoLayout *self,GtkWidget *widget)
   if(l) { container=g_ptr_array_index(order,l-1); layout=g_hash_table_lookup(merged,container); }
   value=(gint64)(gintptr)container; g_array_append_val(input,value);
   for(GtkWidget *child=gtk_widget_get_first_child(container);child;child=gtk_widget_get_next_sibling(child)) {
-    gint64 values[6]={(gint64)(gintptr)child,gtk_widget_should_layout(child)};
+    gint64 values[8]={(gint64)(gintptr)child,gtk_widget_should_layout(child)};
     if(values[1]) {
       GtkRequisition minimum,natural;
       gtk_widget_get_preferred_size(child,&minimum,&natural);
       values[2]=minimum.width; values[3]=minimum.height; values[4]=natural.width; values[5]=natural.height;
+      values[6]=GPOINTER_TO_INT(g_object_get_data(G_OBJECT(child),"appkit-growth-h"));
+      values[7]=GPOINTER_TO_INT(g_object_get_data(G_OBJECT(child),"appkit-growth-v"));
     }
-    g_array_append_vals(input,values,6);
+    g_array_append_vals(input,values,8);
   }
   for(guint i=0;i<layout->guides->len;i++) {
     GtkConstraintGuide *guide=g_ptr_array_index(layout->guides,i);
