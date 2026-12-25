@@ -242,6 +242,12 @@ int main(int argc, char **argv, char **env)
       if (i==0) CHECK(fabs(rowBounds.size.width-boxBounds.size.width)<1, @"rows fill a stack view that hugs them harder");
       else CHECK(rowBounds.size.width<boxBounds.size.width-20, @"rows keep their size with the default hugging");
     }
+    // The rows' own constraints size them, not their frames in the xib: the
+    // stack view, and a sidebar holding it, can get narrower than they were.
+    int formMinimum=0;
+    gtk_widget_measure(formBox,GTK_ORIENTATION_HORIZONTAL,-1,&formMinimum,NULL,NULL,NULL);
+    printf("form %d: minimum width %d\n",i,formMinimum);
+    CHECK(formMinimum<50, @"a stack view's rows sized by constraints have no minimum from their frames");
   }
 
   [window close]; [window release]; [target release];

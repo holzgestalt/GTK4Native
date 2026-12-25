@@ -2015,9 +2015,17 @@ static void stackSlotChildVisible(GObject *child,GParamSpec *spec,gpointer slot)
     }
   NSSize intrinsic=[child intrinsicContentSize];
   NSRect initial=[layoutInput(child)[0] rectValue];
-  if (fixed[0]<0 && intrinsic.width==NSViewNoIntrinsicMetric && !nativeControlSize(child))
+  // A view without an intrinsic size keeps its frame, unless constraints
+  // between it and its subviews size it, as the rows of a form: as in
+  // AppKit, those alone set its size, and its widget measures them.
+  BOOL constrained=NO;
+  for (NSLayoutConstraint *constraint in child.constraints)
+    if ((constraint.firstItem!=child && constraint.firstItem) || (constraint.secondItem && constraint.secondItem!=child)) {
+      constrained=YES; break;
+    }
+  if (fixed[0]<0 && intrinsic.width==NSViewNoIntrinsicMetric && !nativeControlSize(child) && !constrained)
     minimumWidth=MAX(minimumWidth,lround(NSWidth(initial)*_scale));
-  if (fixed[1]<0 && intrinsic.height==NSViewNoIntrinsicMetric && !nativeControlSize(child))
+  if (fixed[1]<0 && intrinsic.height==NSViewNoIntrinsicMetric && !nativeControlSize(child) && !constrained)
     minimumHeight=MAX(minimumHeight,lround(NSHeight(initial)*_scale));
   gtk_widget_set_size_request(nativeChild,minimumWidth,minimumHeight);
 
